@@ -184,3 +184,112 @@ class TestHardRetention:
         db_session.expire_all()
         assert db_session.query(UsageRecordModel).count() > 0, \
             "retention=0 must disable the hard delete"
+
+
+class TestTableRetention:
+    """Issue #3 leftovers: ip_activity / ip_bans / audit_logs / refresh_tokens
+    were never cleaned. One sweep, per-table env horizons, 0 disables."""
+
+    def _user(self, session, username="alice"):
+        from app.persistence.models import UserModel
+        row = session.query(UserModel).filter(UserModel.username == username).one_or_none()
+        if row is None:
+            row = UserModel(username=username)
+            session.add(row)
+            session.commit()
+        return row.id
+
+    def test_old_rows_deleted_across_all_four_tables(self, db_session, monkeypatch):
+        from sqlalchemy.orm import sessionmaker
+
+        from app.jobs.usage_retention import run_usage_retention
+        from app.persistence.models import (
+            AuditLogModel, IPActivityModel, IPBanModel, RefreshTokenModel,
+        )
+
+        uid = self._user(db_session)
+        now = datetime.now(timezone.utc)
+
+        db_session.query(IPActivityModel).delete()
+        db_session.query(IPBanModel).delete()
+        db_session.query(AuditLogModel).delete()
+        db_session.query(RefreshTokenModel).delete()
+
+        # ip_activity: one stale (45 days), one fresh
+        db_session.add(IPActivityModel(
+            source_key="k-old", user_id=uid, ip="1.1.1.1", core_id="xray",
+            first_seen=now - timedelta(days=45), active_since=now - timedelta(days=45),
+            last_seen=now - timedelta(days=45)))
+        db_session.add(IPActivityModel(
+            source_key="k-new", user_id=uid, ip="2.2.2.2", core_id="xray",
+            first_seen=now - timedelta(hours=1), active_since=now - timedelta(hours=1),
+            last_seen=now - timedelta(hours=1)))
+        # ip_bans: expired 45 days ago vs a currently-active ban
+        db_session.add(IPBanModel(
+            user_id=uid, ip="3.3.3.3", banned_at=now - timedelta(days=46),
+            expires_at=now - timedelta(days=45), reason="old", active=False))
+        db_session.add(IPBanModel(
+            user_id=uid, ip="4.4.4.4", banned_at=now, expires_at=now + timedelta(days=1),
+            reason="live", active=True))
+        # audit_logs: 200 days old vs today
+        db_session.add(AuditLogModel(at=now - timedelta(days=200), actor="x", action="old"))
+        db_session.add(AuditLogModel(at=now, actor="x", action="new"))
+        # refresh_tokens: expired 10 days ago; revoked 10 days ago; fresh
+        db_session.add(RefreshTokenModel(
+            token_hash="t-old", user_id=uid, expires_at=now - timedelta(days=10)))
+        db_session.add(RefreshTokenModel(
+            token_hash="t-rev", user_id=uid, expires_at=now + timedelta(days=5),
+            revoked=True, revoked_at=now - timedelta(days=10)))
+        db_session.add(RefreshTokenModel(
+            token_hash="t-new", user_id=uid, expires_at=now + timedelta(days=5)))
+        db_session.commit()
+
+        monkeypatch.setenv("USAGE_RECORDS_COLLAPSE_DAYS", "7")
+        monkeypatch.setenv("USAGE_RECORDS_RETENTION_DAYS", "90")
+        run_usage_retention(sessionmaker(bind=db_session.get_bind()))
+        db_session.expire_all()
+
+        assert db_session.query(IPActivityModel).filter(
+            IPActivityModel.source_key == "k-old").count() == 0
+        assert db_session.query(IPActivityModel).filter(
+            IPActivityModel.source_key == "k-new").count() == 1
+        assert db_session.query(IPBanModel).filter(IPBanModel.ip == "3.3.3.3").count() == 0
+        assert db_session.query(IPBanModel).filter(IPBanModel.ip == "4.4.4.4").count() == 1
+        assert db_session.query(AuditLogModel).filter(
+            AuditLogModel.action == "old").count() == 0
+        assert db_session.query(AuditLogModel).filter(
+            AuditLogModel.action == "new").count() == 1
+        assert db_session.query(RefreshTokenModel).filter(
+            RefreshTokenModel.token_hash.in_(["t-old", "t-rev"])).count() == 0
+        assert db_session.query(RefreshTokenModel).filter(
+            RefreshTokenModel.token_hash == "t-new").count() == 1
+
+    def test_zero_disables_only_that_table(self, db_session, monkeypatch):
+        from sqlalchemy.orm import sessionmaker
+
+        from app.jobs.usage_retention import run_usage_retention
+        from app.persistence.models import AuditLogModel, IPActivityModel
+
+        uid = self._user(db_session)
+        now = datetime.now(timezone.utc)
+        db_session.query(IPActivityModel).delete()
+        db_session.query(AuditLogModel).delete()
+        db_session.add(IPActivityModel(
+            source_key="z-old", user_id=uid, ip="5.5.5.5", core_id="xray",
+            first_seen=now - timedelta(days=90), active_since=now - timedelta(days=90),
+            last_seen=now - timedelta(days=90)))
+        db_session.add(AuditLogModel(at=now - timedelta(days=400), actor="x", action="keep"))
+        db_session.commit()
+
+        monkeypatch.setenv("USAGE_RECORDS_COLLAPSE_DAYS", "7")
+        monkeypatch.setenv("IP_ACTIVITY_RETENTION_DAYS", "0")
+        monkeypatch.setenv("AUDIT_LOG_RETENTION_DAYS", "180")
+        run_usage_retention(sessionmaker(bind=db_session.get_bind()))
+        db_session.expire_all()
+
+        assert db_session.query(IPActivityModel).filter(
+            IPActivityModel.source_key == "z-old").count() == 1, \
+            "IP_ACTIVITY_RETENTION_DAYS=0 must disable only ip_activity"
+        assert db_session.query(AuditLogModel).filter(
+            AuditLogModel.action == "keep").count() == 0, \
+            "other tables keep their own horizons"

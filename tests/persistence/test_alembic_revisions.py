@@ -406,3 +406,30 @@ def test_0009_backfills_stable_domains_and_rule_defaults_with_lossless_downgrade
     assert "routing_domains" not in tables
     assert after_outbounds == outbounds
     assert after_rules == stored_rules
+
+
+def test_0030_drops_redundant_ip_activity_last_seen_index() -> None:
+    """Issue #3: ix_ip_activity_last_seen duplicates the trailing column of the
+    three composite indexes; 0030 drops it and downgrade recreates it."""
+    import sqlite3
+
+    base = Path(tempfile.mkdtemp(prefix="zgalembic0030-"))
+    platform_url = f"sqlite:///{base}/zagros.db"
+    legacy_url = f"sqlite:///{base}/legacy.db"
+    _upgrade(platform_url, legacy_url)
+
+    def _indexes() -> set[str]:
+        with sqlite3.connect(base / "zagros.db") as db:
+            return {r[1] for r in db.execute("PRAGMA index_list(ip_activity)")}
+
+    idx = _indexes()
+    assert "ix_ip_activity_last_seen" not in idx
+    assert {"ix_ip_activity_user_last", "ix_ip_activity_core_last",
+            "ix_ip_activity_node_last"} <= idx
+
+    _downgrade(platform_url, legacy_url, "0029_usage_factors")
+    assert "ix_ip_activity_last_seen" in _indexes(), \
+        "downgrade must bring the index back"
+
+    _upgrade(platform_url, legacy_url)
+    assert "ix_ip_activity_last_seen" not in _indexes()

@@ -490,8 +490,10 @@ class IPActivityModel(Base):
     """Observed authenticated source IP, independent from stable HWID rows."""
 
     __tablename__ = "ip_activity"
+    # issue #3: the standalone last_seen index was redundant — the three
+    # composite indexes already lead with the filtered column and trail with
+    # last_seen; the table is now retention-bounded too (30 days).
     __table_args__ = (
-        Index("ix_ip_activity_last_seen", "last_seen"),
         Index("ix_ip_activity_user_last", "user_id", "last_seen"),
         Index("ix_ip_activity_core_last", "core_id", "last_seen"),
         Index("ix_ip_activity_node_last", "node_id", "last_seen"),

@@ -59,6 +59,23 @@ class PlatformConfigError(RuntimeError):
     pass
 
 
+async def _daemon_ready(driver) -> bool:
+    """False when a live-only driver's daemon is not up yet (issue #5).
+
+    Drivers that talk to a long-running daemon (SoftEther/vpncmd) expose
+    ``daemon_ready_for_commands``: a free local process probe. Deferring
+    without issuing commands avoids the boot-time vpncmd login burst that
+    tripped SoftEther's rate limit on every start.
+    """
+    hook = getattr(driver, "daemon_ready_for_commands", None)
+    if not callable(hook):
+        return True
+    try:
+        return bool(await hook())
+    except Exception:  # noqa: BLE001 — a probe failure must not block boot
+        return True
+
+
 def _normalize_legacy_cipher(protocol: str, settings: dict) -> dict:
     """Map pre-canonical Shadowsocks cipher names on account replay.
 
@@ -319,6 +336,13 @@ class PlatformRuntime:
             account_pending = await self._retry_deferred_boot_work(
                 self._restore_core_accounts, account_pending, label="account")
         routing = set(getattr(self, "_boot_routing_deferred", set()) or set())
+        if studio_pending or account_pending:
+            logger.error(
+                "boot deferred retry finished with unresolved cores: "
+                "studio=%s account=%s", sorted(studio_pending),
+                sorted(account_pending))
+        else:
+            logger.info("boot deferred retry finished: all cores reconciled")
         await self._write_boot_report(studio_pending, account_pending, routing)
 
     async def _retry_deferred_boot_work(
@@ -357,11 +381,16 @@ class PlatformRuntime:
                 delay = min(2.0 + (attempt - 1) * 0.5, 8.0)
                 await asyncio.sleep(delay)
             remaining = await operation(remaining)
-            if remaining:
-                logger.warning(
-                    "%s reconciliation still deferred after warm-up attempt %d/%d: %s",
-                    label, attempt, attempts, sorted(remaining),
+            if not remaining:
+                logger.info(
+                    "%s reconciliation completed on warm-up attempt %d/%d",
+                    label, attempt, attempts,
                 )
+                break
+            logger.warning(
+                "%s reconciliation still deferred after warm-up attempt %d/%d: %s",
+                label, attempt, attempts, sorted(remaining),
+            )
         return remaining
 
     async def boot_cores(self) -> None:
@@ -416,6 +445,17 @@ class PlatformRuntime:
                     await self.core_manager.start_core("xray")
             except Exception as exc:  # noqa: BLE001 — other cores still boot
                 logger.error("built-in xray recovery/start failed: %s", exc)
+            # Issue #13: the boot is the moment a newly-added inbound (created
+            # while the panel was down, or by an upgrade that introduced one)
+            # would otherwise auto-join every user of its protocol. Diff the
+            # catalog against the seen set and exclude it from the users that
+            # must not receive it; the first observation only seeds the set.
+            try:
+                from app.platform.provisioning import apply_new_inbound_exclusions
+
+                await apply_new_inbound_exclusions(self, "xray")
+            except Exception as exc:  # noqa: BLE001 — boot must not fail on this
+                logger.warning("boot: new-inbound exclusion sweep failed: %s", exc)
         # Rules/outbounds are desired state just like Studio documents and
         # accounts. Older boots restored the latter two but silently forgot
         # the network graph, so every update/restart returned service traffic
@@ -544,6 +584,12 @@ class PlatformRuntime:
                 continue
             if not doc:
                 continue
+            if not await _daemon_ready(driver):
+                deferred.add(core_id)
+                logger.info(
+                    "studio hydration: %s daemon is not running yet — deferred "
+                    "to the post-start retry (no vpncmd probe issued)", core_id)
+                continue
             # A stored document with no inbounds is a truthful "nothing
             # configured" state, not a failure: retrying it 60 times only
             # produced a wall of errors for cores the operator never wired up.
@@ -661,6 +707,17 @@ class PlatformRuntime:
                     enabled=True, expire_at=lease.not_after,
                     settings=dict(lease.settings),
                 ))
+            try:
+                driver = self.core_manager.get(core_id)
+            except Exception:  # noqa: BLE001 — core vanished mid-boot
+                driver = None
+            if driver is not None and not await _daemon_ready(driver):
+                deferred.add(core_id)
+                logger.info(
+                    "account hydration: %s daemon is not running yet — %d "
+                    "account(s) deferred to the post-start retry (no vpncmd "
+                    "probe issued)", core_id, len(accounts))
+                continue
             try:
                 await self.core_manager.sync_accounts(core_id, accounts)
                 logger.info("account hydration: %s restored %d account(s)",

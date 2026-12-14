@@ -18,6 +18,8 @@ from typing import Protocol, runtime_checkable
 
 from app.cores.drivers.softether.setool import (
     CloneServers,
+    ListenerList,
+    parse_listener_list,
     parse_openvpn_get,
     parse_sstp_get,
     IPsecServices,
@@ -72,8 +74,18 @@ class SoftEtherBackend(Protocol):
         """`SstpEnable yes|no` — the MS-SSTP clone switch on TCP/443."""
         ...
 
+    def listener_list(self) -> ListenerList:
+        """Live TCP listeners per ``ListenerList`` (issue #5 bug E)."""
+        ...
+    def flush(self) -> None:
+        """Persist live configuration to vpn_server.config (``Flush``)."""
+        ...
     def listener_delete(self, port: int) -> bool:
         """Delete a generic TCP listener; False means it was already absent."""
+        ...
+    def admin_source_restriction(self, *, loopback_only: bool) -> bool:
+        """Restrict vpncmd/Server-Manager administration to loopback
+        (``adminip.txt``); False = default open. Returns True when changed."""
         ...
     def secure_nat_ensure(self, *, hub_name: str | None = None) -> None:
         """Ensure a Virtual Hub has SecureNAT + DHCP enabled."""
@@ -396,6 +408,7 @@ class LocalSoftEtherBackend:
             f"/ETHERIP:{yn(etherip)} /PSK:{psk_arg} /DEFAULTHUB:{hub}",
             hub=False,
         )
+        self._flush_best_effort()
 
     # ------------------------------------------------------------------ #
     # Clone servers (OpenVPN on UDP, MS-SSTP on TCP/443)
@@ -421,9 +434,114 @@ class LocalSoftEtherBackend:
             f"/PORTS:{','.join(str(p) for p in clean)}",
             hub=False,
         )
+        self._flush_best_effort()
 
     def sstp_clone_set(self, *, enabled: bool) -> None:
         self._cmd(f"SstpEnable {'yes' if enabled else 'no'}", hub=False)
+        self._flush_best_effort()
+
+    def listener_list(self) -> ListenerList:
+        """Live TCP listeners per ``ListenerList`` (issue #5 bug E).
+
+        The driver compares this against what the enabled features need on
+        EVERY start, instead of trusting the ``factory_listeners_pruned``
+        flag: a prune that was never flushed to vpn_server.config (the panel
+        container restarted before SoftEther wrote its file) came back after
+        the restart and the flag said "done" forever.
+        """
+        return parse_listener_list(self._cmd("ListenerList", hub=False))
+
+    def flush(self) -> None:
+        """Persist the live configuration to vpn_server.config (issue #5 E).
+
+        vpncmd mutations (ListenerDelete, IPsecEnable, clone switches,
+        account writes) live in memory until the server writes its file. A
+        panel container restart in that window reverted the change. ``Flush``
+        makes it durable now. Best-effort by contract: callers treat a
+        refused flush as a warning, never as a failed mutation.
+        """
+        self._cmd("Flush", hub=False)
+
+    _ADMINIP_LOOPBACK = "127.0.0.1\n::1\n"
+
+    def _local_admin_dir(self) -> str | None:
+        """Directory the local daemon reads ``adminip.txt`` from, or None.
+
+        Only a LOCAL SoftEther server can be hardened from here: the file
+        lives beside the vpnserver executable. A remote ``server`` setting
+        is left untouched (we cannot edit a file on another host).
+        """
+        configured = str(self.server or "localhost").strip() or "localhost"
+        host = configured
+        if host.startswith("["):
+            host = host[1:].split("]", 1)[0]
+        elif host.count(":") == 1:
+            host = host.split(":", 1)[0]
+        if host.lower() not in {"localhost", "127.0.0.1", "::1"}:
+            return None
+        binary = self.server_binary()
+        if binary:
+            return os.path.dirname(binary)
+        if os.path.isdir(self._INSTALL_ROOT):
+            return self._INSTALL_ROOT
+        return None
+
+    def admin_source_restriction(self, *, loopback_only: bool) -> bool:
+        """Bind SoftEther ADMINISTRATION connections to loopback (issue #5 E).
+
+        With ``feature_softether: false`` nothing needs TCP/5555 for VPN
+        service, but the daemon still answers on 0.0.0.0/[::] — and 5555
+        cannot be deleted (it is the panel's own vpncmd path). SoftEther has
+        no per-listener bind address; its native control is ``adminip.txt``
+        next to vpnserver: an allowlist for Server/Hub *administration mode*
+        connections only. VPN clients (native SoftEther protocol included)
+        are unaffected and the panel always administers over loopback.
+
+        The daemon re-reads the file in real time, so no restart is needed.
+        ``loopback_only=False`` restores the default open state by removing
+        the file — but only when its content is the payload written here, so
+        an operator-authored allowlist is never destroyed. Returns True when
+        the file changed; filesystem problems degrade to a warning.
+        """
+        directory = self._local_admin_dir()
+        if directory is None:
+            return False
+        path = os.path.join(directory, "adminip.txt")
+        if loopback_only:
+            if os.path.isfile(path):
+                try:
+                    with open(path, encoding="utf-8") as fh:
+                        if fh.read() == self._ADMINIP_LOOPBACK:
+                            return False
+                except OSError:
+                    pass
+            tmp = path + ".part"
+            try:
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(self._ADMINIP_LOOPBACK)
+                os.replace(tmp, path)
+            except OSError as exc:
+                logger.warning("softether: cannot write %s (%s) — vpncmd "
+                               "administration stays reachable from any "
+                               "source address", path, exc)
+                return False
+            return True
+        try:
+            with open(path, encoding="utf-8") as fh:
+                content = fh.read()
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            logger.warning("softether: cannot read %s (%s)", path, exc)
+            return False
+        if content != self._ADMINIP_LOOPBACK:
+            return False  # operator-authored allowlist: never delete it
+        try:
+            os.unlink(path)
+        except OSError as exc:
+            logger.warning("softether: cannot remove %s (%s)", path, exc)
+            return False
+        return True
 
     def listener_delete(self, port: int) -> bool:
         """Remove one generic TCP listener without masking real vpncmd errors.
@@ -448,7 +566,17 @@ class LocalSoftEtherBackend:
             )):
                 return False
             raise
+        self._flush_best_effort()
         return True
+
+    def _flush_best_effort(self) -> None:
+        """``Flush`` after a mutation — a refused save is a warning, not an error."""
+        try:
+            self.flush()
+        except Exception as exc:  # noqa: BLE001 — mutation already happened live
+            logger.warning("softether: Flush after a configuration change "
+                           "failed (change is live but not yet persisted): %s",
+                           exc)
 
     def hub_list(self) -> list[str]:
         """Return live Virtual Hub names without changing the configured hub."""
@@ -524,6 +652,7 @@ class LocalSoftEtherBackend:
             except Exception:  # noqa: BLE001 - preserve credential failure
                 pass
             raise
+        self._flush_best_effort()
 
     def hub_user_delete(self, hub_name: str, username: str) -> None:
         hub_name = self._validate_hub_name(hub_name)
@@ -535,6 +664,8 @@ class LocalSoftEtherBackend:
             if not any(marker in str(exc).lower() for marker in
                        ("not found", "not exist", "no such")):
                 raise
+            return
+        self._flush_best_effort()
 
     def routed_tap_ensure(
         self, *, device: str = "zgsoft", subnet: str = "192.168.30.0/24",
@@ -1478,21 +1609,26 @@ class LocalSoftEtherBackend:
 
     def user_create(self, username: str, note: str = "") -> None:
         self._cmd(f'UserCreate {username} /GROUP: /REALNAME:"{note}" /NOTE:panel')
+        self._flush_best_effort()
 
     def user_delete(self, username: str) -> None:
         self._cmd(f"UserDelete {username}")
+        self._flush_best_effort()
 
     def user_password_set(self, username: str, password: str) -> None:
         self._cmd(f"UserPasswordSet {username} /PASSWORD:{password}")
+        self._flush_best_effort()
 
     def user_expires_set(self, username: str, expires: str | None) -> None:
         if expires is None:
             self._cmd(f"UserExpiresSet {username} /EXPIRES:none")
         else:
             self._cmd(f'UserExpiresSet {username} /EXPIRES:"{expires}"')
+        self._flush_best_effort()
 
     def suspend_user(self, username: str) -> None:
         self._cmd(f'UserExpiresSet {username} /EXPIRES:"{_SUSPENDED_EXPIRES}"')
+        self._flush_best_effort()
 
     def user_get(self, username: str) -> UserStatistics:
         return parse_user_get(self._cmd(f"UserGet {username}"))
@@ -1654,6 +1790,11 @@ class LocalSoftEtherBackend:
                     f"{self._safe_command(str(exc))}") from exc
             self._active_server = candidate
             break
+        # The reconcile session is hub-scoped (``/HUB:…``) and vpncmd holds
+        # the new users in the daemon's memory; persist them to
+        # vpn_server.config now (issue #5 bug E — the same missing flush that
+        # reverted listener prunes also reverted accounts on a fast restart).
+        self._flush_best_effort()
 
     def session_list(self) -> list[SESession]:
         return parse_session_list(self._cmd("SessionList", csv=True))

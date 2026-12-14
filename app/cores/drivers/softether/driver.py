@@ -929,7 +929,10 @@ class SoftEtherDriver(BaseCoreDriver):
         s["feature_l2tp_raw"] = l2tp_raw
         s["feature_etherip"] = etherip
 
+        mutated = False
+
         async def command(command: str, *, ignore_exists: bool = False) -> None:
+            nonlocal mutated
             try:
                 await asyncio.to_thread(self._backend._cmd, command, hub=False)  # noqa: SLF001
             except CoreError as exc:
@@ -940,8 +943,12 @@ class SoftEtherDriver(BaseCoreDriver):
                     # same idempotent condition the backend helper maps.
                     "error code 52", "error code 53", "error code 54",
                 )):
+                    # An idempotent error may still have changed the server
+                    # (e.g. ListenerCreate racing a rebuild): persist anyway.
+                    mutated = True
                     return
                 raise
+            mutated = True
 
         # Native SoftEther is a TCP listener, independently managed.
         if "softether" in wanted:
@@ -1014,6 +1021,12 @@ class SoftEtherDriver(BaseCoreDriver):
         s["feature_tags"] = {
             proto: str(entry["tag"]) for proto, entry in wanted.items()
         }
+        # issue #5 bug E: raw ListenerCreate/ListenerDelete/clone commands
+        # issued above must survive a panel container restart. One Flush
+        # (one extra vpncmd login) persists the whole batch.
+        if mutated:
+            await self._flush_best_effort()
+        await self._sync_admin_source_restriction()
 
     # ------------------------------------------------------------------ #
     # clone servers — SoftEther's factory config answers OpenVPN on UDP/1194
@@ -1034,7 +1047,83 @@ class SoftEtherDriver(BaseCoreDriver):
             logger.warning("softether: cannot read clone-server switches (%s)", exc)
             return None
 
+    async def _flush_best_effort(self) -> None:
+        """Persist live vpncmd mutations to vpn_server.config (issue #5 E).
+
+        Raw ``ListenerCreate`` / ``ListenerDelete`` / clone-switch commands
+        issued by this driver live only in the daemon's memory until the
+        server writes its file; a panel container restart in that window
+        reverted them. A refused Flush is a warning, never a failed apply.
+        """
+        flush = getattr(self._backend, "flush", None)
+        if not callable(flush):
+            return
+        try:
+            await asyncio.to_thread(flush)
+        except Exception as exc:  # noqa: BLE001 — mutation already live
+            logger.warning("softether: Flush after a configuration change "
+                           "failed (change is live but not yet persisted): %s",
+                           exc)
+
+    async def _sync_admin_source_restriction(self) -> None:
+        """Keep vpncmd administration bound to loopback when the native
+        SoftEther protocol is NOT granted (issue #5 bug E).
+
+        ``feature_softether: false`` needs no TCP/5555 for VPN service, yet
+        the daemon keeps listening on 0.0.0.0/[::] for administration. The
+        port cannot be deleted — it is the panel's own vpncmd path — so the
+        backend writes SoftEther's ``adminip.txt`` allowlist (administration
+        mode only; VPN clients are unaffected). With the native protocol
+        granted the file is removed again, restoring the default.
+        """
+        restrict = getattr(self._backend, "admin_source_restriction", None)
+        if not callable(restrict):
+            return
+        loopback_only = not bool(self.settings.get("feature_softether"))
+        try:
+            changed = await asyncio.to_thread(restrict, loopback_only=loopback_only)
+        except Exception as exc:  # noqa: BLE001 — hardening is best-effort
+            logger.warning("softether: cannot update the vpncmd source-address "
+                           "allowlist: %s", exc)
+            return
+        if changed:
+            logger.info(
+                "softether: vpncmd administration %s",
+                "restricted to loopback (adminip.txt written)"
+                if loopback_only else "opened again (adminip.txt removed)")
+
+    async def daemon_ready_for_commands(self) -> bool:
+        """Cheap local liveness probe used by boot hydration (issue #5).
+
+        Starting the panel used to fire vpncmd logins at a SoftEther daemon
+        that was not up yet from three places in a row (studio hydration,
+        account hydration, start probe). Each attempt walks four endpoint
+        candidates and its own retry loop, so the login burst tripped
+        SoftEther's rate limit exactly as the daemon came up — the boot then
+        logged "vpncmd management login was refused by the server
+        (rate-limited connection attempt)" on every start. The local process
+        table is authoritative and free: when the exact vpnserver binary is
+        not running, hydration defers without issuing a single command and
+        the post-start retry reconciles against a live daemon.
+        """
+        probe = getattr(self._backend, "server_running", None)
+        if not callable(probe):
+            return True
+        server = str(getattr(self._backend, "server", "localhost") or "localhost")
+        host = server
+        if host.startswith("["):
+            host = host[1:].split("]", 1)[0]
+        elif host.count(":") == 1:
+            host = host.split(":", 1)[0]
+        if host.lower() not in {"localhost", "127.0.0.1", "::1"}:
+            return True  # remote/external server: no local process to inspect
+        try:
+            return bool(await asyncio.to_thread(probe))
+        except Exception:  # noqa: BLE001 — never block hydration on a probe bug
+            return True
+
     async def _converge_clone_servers(self) -> None:
+        await self._sync_admin_source_restriction()
         live = await self._live_clone_servers()
         if live is None:
             return
@@ -1081,30 +1170,54 @@ class SoftEtherDriver(BaseCoreDriver):
                     "but ipsec_psk is empty — IPsec left off; reinstall with "
                     "a PSK (one is minted automatically on install) or save "
                     "the inbound through the wizard.")
-        # f-softlisteners-1: the factory ListenerList (992/5555/1194/443)
-        # must not keep ports hostage when no feature needs them. 5555 stays:
-        # it is the panel's own vpncmd management endpoint (fallback
-        # 992/1194/443 remains for upgrades mid-flight).
+        # f-softlisteners-1 + issue #5 bug E: the factory listeners
+        # (992/5555/1194/443) must not keep ports hostage when no feature
+        # needs them. 5555 stays: it is the panel's own vpncmd management
+        # endpoint. The LIVE ListenerList is compared against what the
+        # enabled features need on EVERY start — a prune that was never
+        # flushed to vpn_server.config (container restart before SoftEther
+        # wrote its file) came back, and the old one-time
+        # `factory_listeners_pruned` flag never retried it. The flag stays
+        # as the fallback for backends without a listener_list verb.
         delete_listener = getattr(self._backend, "listener_delete", None)
         if callable(delete_listener):
-            # Prune ONCE and remember: a converged server must not be
-            # re-commanded on every start (idempotency contract). 1194's
-            # marker is dropped when the OpenVPN clone is granted so a later
-            # disable prunes the port it re-created.
-            pruned = [int(p) for p in (s.get("factory_listeners_pruned") or [])
-                      if str(p).isdigit()]
-            targets: list[int] = []
-            if 992 not in pruned:
-                targets.append(992)
-            if not want_ovpn and 1194 not in pruned:
-                targets.append(1194)
-            if want_ovpn and 1194 in pruned:
-                pruned.remove(1194)
-                s["factory_listeners_pruned"] = pruned
+            live_ports: list[int] | None = None
+            reader = getattr(self._backend, "listener_list", None)
+            if callable(reader):
+                try:
+                    listeners = await asyncio.to_thread(reader)
+                    live_ports = [int(p) for p in (getattr(listeners, "ports", ()) or ())]
+                except Exception as exc:  # noqa: BLE001 — fall back to the flag
+                    logger.warning("softether: cannot read the live listener "
+                                   "list (%s) — using the remembered prune state", exc)
+            if live_ports is not None:
+                targets = [port for port in (992, 1194) if port in live_ports]
+                if want_ovpn:
+                    targets = [port for port in targets if port != 1194]
+                # keep the persisted markers in sync with reality
+                pruned = [port for port in (992, 1194) if port not in live_ports]
+                if pruned != (s.get("factory_listeners_pruned") or []):
+                    s["factory_listeners_pruned"] = pruned
+            else:
+                # Prune ONCE and remember: a converged server must not be
+                # re-commanded on every start (idempotency contract). 1194's
+                # marker is dropped when the OpenVPN clone is granted so a
+                # later disable prunes the port it re-created.
+                pruned = [int(p) for p in (s.get("factory_listeners_pruned") or [])
+                          if str(p).isdigit()]
+                targets = []
+                if 992 not in pruned:
+                    targets.append(992)
+                if not want_ovpn and 1194 not in pruned:
+                    targets.append(1194)
+                if want_ovpn and 1194 in pruned:
+                    pruned.remove(1194)
+                    s["factory_listeners_pruned"] = pruned
             for port in targets:
                 try:
                     await asyncio.to_thread(delete_listener, port)
-                    pruned.append(port)
+                    if port not in pruned:
+                        pruned.append(port)
                     s["factory_listeners_pruned"] = pruned
                 except Exception:  # noqa: BLE001 — absent = fine
                     pass

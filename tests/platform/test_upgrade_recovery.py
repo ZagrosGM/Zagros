@@ -385,3 +385,122 @@ def test_upgrade_runtime_persistence_test(tmp_path) -> None:
         assert "AllowedIPs = 10.66.66.2/32" in config
 
     asyncio.run(run())
+
+
+# --------------------------------------------------------------------- #
+# issue #5 smaller item 2 — boot hydration must not fire a vpncmd login
+# burst at a SoftEther daemon that is not up yet (that burst tripped
+# SoftEther's login rate limit on every start, and the retry left no
+# success log line).
+# --------------------------------------------------------------------- #
+
+def test_account_hydration_defers_without_commands_when_daemon_is_down() -> None:
+    async def run() -> None:
+        synced: list[list] = []
+
+        class Driver:
+            async def daemon_ready_for_commands(self):
+                return False
+
+            async def sync_accounts(self, accounts, **_kwargs):
+                synced.append(list(accounts))
+
+        manager = CoreManager(_Store())
+        manager.attach("softether", Driver(), enabled=True, state=CoreState.STOPPED)
+        row = {"user_id": 1, "core_id": "softether", "account_id": "1.alice.l2tp",
+               "protocol": "l2tp", "enabled": True,
+               "settings": {"password": "pw", "inbound_tags": ["l2tp"]}}
+        runtime = SimpleNamespace(core_manager=manager, users=_Users([row]))
+        restore = PlatformRuntime._restore_core_accounts.__get__(runtime, type(runtime))
+        assert await restore({"softether"}) == {"softether"}
+        assert synced == [], "no vpncmd login may be issued to a stopped daemon"
+
+    asyncio.run(run())
+
+
+def test_studio_hydration_defers_without_commands_when_daemon_is_down() -> None:
+    async def run() -> None:
+        applied: list = []
+
+        class Driver:
+            async def daemon_ready_for_commands(self):
+                return False
+
+            async def apply_studio_document(self, doc):
+                applied.append(doc)
+
+        class Studio:
+            async def get_document(self, core_id):
+                return {"inbounds": [{"tag": "l2tp", "protocol": "l2tp"}]}
+
+            async def save_document(self, core_id, doc):  # pragma: no cover
+                raise AssertionError("must not persist on a deferred hydration")
+
+        class Manager:
+            def list_cores(self): return ["softether"]
+            def get(self, core_id): return Driver()
+
+        runtime = SimpleNamespace(core_manager=Manager(), studio_store=Studio())
+        hydrate = PlatformRuntime._hydrate_studio_documents.__get__(
+            runtime, type(runtime))
+        assert await hydrate() == {"softether"}
+        assert applied == []
+
+    asyncio.run(run())
+
+
+def test_warmup_retry_logs_when_it_completes(caplog) -> None:
+    async def run() -> None:
+        calls = 0
+
+        async def reconcile(pending: set[str]) -> set[str]:
+            nonlocal calls
+            calls += 1
+            return {"softether"} if calls < 3 else set()
+
+        runtime = SimpleNamespace()
+        retry = PlatformRuntime._retry_deferred_boot_work.__get__(
+            runtime, type(runtime))
+        with caplog.at_level("INFO", logger="app.platform.runtime"):
+            remaining = await retry(
+                reconcile, {"softether"}, label="account",
+                attempts=5, delay_seconds=0,
+            )
+        assert remaining == set()
+        messages = [r.getMessage() for r in caplog.records]
+        assert any("account reconciliation completed on warm-up attempt 3/5" in m
+                   for m in messages), messages
+        assert not any("still deferred" in m and "attempt 3/5" in m
+                       for m in messages), messages
+
+    asyncio.run(run())
+
+
+def test_softether_daemon_ready_gate_only_probes_local_servers() -> None:
+    from app.cores.drivers.softether.driver import SoftEtherDriver
+
+    class Backend:
+        server = "localhost"
+
+        def __init__(self, running: bool):
+            self.running = running
+            self.probes = 0
+
+        def server_running(self):
+            self.probes += 1
+            return self.running
+
+    up = Backend(True)
+    driver = SoftEtherDriver({"admin_password": "pw"}, backend=up)
+    assert asyncio.run(driver.daemon_ready_for_commands()) is True
+    assert up.probes == 1
+
+    down = Backend(False)
+    driver = SoftEtherDriver({"admin_password": "pw"}, backend=down)
+    assert asyncio.run(driver.daemon_ready_for_commands()) is False
+
+    remote = Backend(False)
+    remote.server = "vpn.example.test"
+    driver = SoftEtherDriver({"admin_password": "pw"}, backend=remote)
+    assert asyncio.run(driver.daemon_ready_for_commands()) is True
+    assert remote.probes == 0, "a remote server has no local process to inspect"

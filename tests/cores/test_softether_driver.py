@@ -822,12 +822,15 @@ def test_local_backend_clone_verbs_and_parsers(monkeypatch) -> None:
     backend.openvpn_clone_set(enabled=True, ports=[995, 1194, 995])
     backend.sstp_clone_set(enabled=True)
     assert backend.listener_delete(443) is True
+    # issue #5 bug E: every mutating command is followed by Flush so the
+    # change is written to vpn_server.config before the panel can restart.
     assert issued == [
         ("OpenVpnGet", False), ("SstpGet", False),
-        ("OpenVpnEnable no /PORTS:1194", False),
+        ("OpenVpnEnable no /PORTS:1194", False), ("Flush", False),
         ("OpenVpnEnable yes /PORTS:995,1194", False),   # de-duplicated, sorted
-        ("SstpEnable yes", False),
-        ("ListenerDelete 443", False),
+        ("Flush", False),
+        ("SstpEnable yes", False), ("Flush", False),
+        ("ListenerDelete 443", False), ("Flush", False),
     ], issued
 
 
@@ -1765,3 +1768,255 @@ def test_full_replay_still_prunes_unknown_accounts() -> None:
         assert backend.deleted == ["2.bob"]
 
     asyncio.run(run())
+
+
+# --------------------------------------------------------------------- #
+# issue #5 bug E — the factory listener prune must be flushed and
+# re-checked against the live ListenerList on every start
+# --------------------------------------------------------------------- #
+
+class _ListenerListBackend(_CloneAwareBackend):
+    """Clone-aware backend that also exposes the live ListenerList verb."""
+
+    def __init__(self, live_ports, **kwargs):
+        super().__init__(**kwargs)
+        from app.cores.drivers.softether.setool import ListenerList
+
+        self._live_listeners = ListenerList(ports=tuple(sorted(live_ports)))
+        self.list_reads = 0
+
+    def listener_list(self):
+        self.list_reads += 1
+        return self._live_listeners
+
+    def listener_delete(self, port):
+        from app.cores.drivers.softether.setool import ListenerList
+
+        result = super().listener_delete(port)
+        self._live_listeners = ListenerList(
+            ports=tuple(p for p in self._live_listeners.ports if p != port))
+        return result
+
+
+def test_start_prunes_against_the_live_listener_list_not_only_the_flag() -> None:
+    """bug E: the flag said [992, 1194] was pruned, but the daemon (never
+    flushed before the container restarted) STILL listens on them — the
+    start must re-delete them from the live truth."""
+    backend = _ListenerListBackend(live_ports=(992, 1194, 5555), openvpn=False, sstp=False)
+    driver, _ = _driver({"factory_listeners_pruned": [992, 1194]}, backend=backend)
+    asyncio.run(driver.start())
+    assert "ListenerDelete 992" in backend.switches
+    assert "ListenerDelete 1194" in backend.switches
+    assert backend.list_reads >= 1
+    assert 992 not in backend._live_listeners.ports
+    assert backend.listeners == {5555}
+
+
+def test_start_does_not_recommand_a_listener_the_live_list_already_lacks() -> None:
+    """A converged daemon (live list = [5555]) is not re-commanded, even
+    though the flag was never persisted for it."""
+    backend = _ListenerListBackend(live_ports=(5555,), openvpn=False, sstp=False)
+    driver, _ = _driver({}, backend=backend)
+    asyncio.run(driver.start())
+    assert not any(cmd.startswith("ListenerDelete 992") for cmd in backend.switches)
+    assert not any(cmd.startswith("ListenerDelete 1194") for cmd in backend.switches)
+    # the persisted marker catches up with reality
+    assert driver.settings["factory_listeners_pruned"] == [992, 1194]
+
+
+def test_start_keeps_1194_when_the_openvpn_clone_recreated_it() -> None:
+    backend = _ListenerListBackend(live_ports=(992, 1194, 5555), openvpn=True,
+                                   ports=(1194,), sstp=False)
+    driver, _ = _driver({"feature_ovpn": True, "ovpn_ports": "1194"}, backend=backend)
+    asyncio.run(driver.start())
+    assert "ListenerDelete 992" in backend.switches
+    assert "ListenerDelete 1194" not in backend.switches, \
+        "the OpenVPN clone owns UDP/1194 — its factory TCP twin must stay"
+
+
+def test_real_backend_flush_is_issued_after_mutations(monkeypatch) -> None:
+    """The LocalSoftEtherBackend sends Flush after IPsecEnable, the clone
+    switches and ListenerDelete; a Flush that fails surfaces only as a
+    warning (the mutation already happened live)."""
+    from app.cores.drivers.softether.backend import LocalSoftEtherBackend
+
+    backend = LocalSoftEtherBackend({"admin_password": "pw"})
+    issued: list[str] = []
+
+    def fake_cmd(command, *, csv=False, hub=True, hub_name=None):
+        issued.append(command)
+        return "The command completed successfully."
+
+    monkeypatch.setattr(backend, "_cmd", fake_cmd)
+    backend.ipsec_services_set(l2tp=True, l2tp_raw=False, etherip=False,
+                               psk="k" * 24, default_hub="DEFAULT")
+    backend.openvpn_clone_set(enabled=False, ports=[1194])
+    backend.sstp_clone_set(enabled=False)
+    assert backend.listener_delete(992) is True
+    assert issued[-1] == "Flush" and issued.count("Flush") == 4, issued
+
+    # a refused Flush must not mask the successful mutation
+    def flaky(command, *, csv=False, hub=True, hub_name=None):
+        if command == "Flush":
+            raise CoreError("vpncmd 'Flush' failed: rc=1")
+        return "ok"
+
+    monkeypatch.setattr(backend, "_cmd", flaky)
+    backend.sstp_clone_set(enabled=True)          # must not raise
+    assert backend.listener_delete(443) is True   # must not raise either
+
+
+def test_listener_list_parser_reads_vpncmd_output() -> None:
+    from app.cores.drivers.softether.setool import parse_listener_list
+
+    text = (
+        "VPN Server>ListenerList\n"
+        "ListenerList command - Get List of TCP Listeners\n"
+        "Item        |Value\n"
+        "------------+-----\n"
+        "Listener 992|TCP\n"
+        "Listener 1194|TCP\n"
+        "Listener 5555|TCP\n"
+        "The command completed successfully.\n"
+    )
+    parsed = parse_listener_list(text)
+    assert parsed.ports == (992, 1194, 5555)
+    assert parse_listener_list("").ports == ()
+    assert parse_listener_list("The command completed successfully.").ports == ()
+
+
+# --------------------------------------------------------------------- #
+# issue #5 bug E — every user-account mutation is flushed too, so the
+# hub accounts survive a fast panel restart (same root cause as the
+# listener prune coming back)
+# --------------------------------------------------------------------- #
+
+def test_user_mutations_flush_the_configuration(monkeypatch) -> None:
+    backend = _se_backend()
+    issued: list[str] = []
+
+    def fake_cmd(command, *, csv=False, hub=True, hub_name=None):
+        issued.append(command)
+        return "The command completed successfully."
+
+    monkeypatch.setattr(backend, "_cmd", fake_cmd)
+    backend.user_create("1.alice")
+    assert issued[-1] == "Flush"
+    backend.user_password_set("1.alice", "pw")
+    assert issued[-1] == "Flush"
+    backend.user_expires_set("1.alice", None)
+    assert issued[-1] == "Flush"
+    backend.suspend_user("1.alice")
+    assert issued[-1] == "Flush"
+    backend.user_delete("1.alice")
+    assert issued[-1] == "Flush"
+    # every mutation got its own Flush right after it
+    assert issued == [
+        "UserCreate 1.alice /GROUP: /REALNAME:\"\" /NOTE:panel", "Flush",
+        "UserPasswordSet 1.alice /PASSWORD:pw", "Flush",
+        "UserExpiresSet 1.alice /EXPIRES:none", "Flush",
+        'UserExpiresSet 1.alice /EXPIRES:"2000/01/01 00:00:00"', "Flush",
+        "UserDelete 1.alice", "Flush",
+    ], issued
+
+
+def test_users_reconcile_flushes_after_the_pty_session(monkeypatch) -> None:
+    """The reconcile session is hub-scoped and runs on one PTY; one
+    server-scope Flush afterwards persists the whole account batch."""
+    import app.cores.routing.softether_client as channel
+
+    backend = _se_backend()
+    backend.admin_password = "server-admin"
+    monkeypatch.setattr(backend, "vpncmd_binary", lambda: "/vpncmd")
+    sessions: list[list[str]] = []
+
+    def run(argv, **kwargs):
+        followup = kwargs.get("followup_factory")
+        commands = list(kwargs.get("commands") or [])
+        if followup is not None:
+            commands += list(followup(
+                "User Name,Full Name,Group Name,Description,Auth Method,Num Logins\n"))
+        sessions.append(commands)
+        return "The command completed successfully.\n"
+
+    monkeypatch.setattr(channel, "run_vpncmd_pty", run)
+    backend.users_reconcile([("1.alice", "alice", "pw", True)], [])
+    assert sessions[0][0] == "UserList"
+    assert any(c.startswith("UserCreate 1.alice ") for c in sessions[0])
+    assert sessions[-1] == ["Flush"], sessions
+
+
+def test_flush_failure_never_masks_a_successful_user_mutation(monkeypatch) -> None:
+    backend = _se_backend()
+
+    def flaky(command, *, csv=False, hub=True, hub_name=None):
+        if command == "Flush":
+            raise CoreError("vpncmd 'Flush' failed: rc=1")
+        return "ok"
+
+    monkeypatch.setattr(backend, "_cmd", flaky)
+    backend.user_create("1.alice")            # must not raise
+    backend.user_delete("1.alice")            # must not raise
+    backend.user_expires_set("1.alice", "2100/01/01 00:00:00")
+
+
+# --------------------------------------------------------------------- #
+# issue #5 bug E — with feature_softether: false nothing needs TCP/5555
+# for VPN traffic, but vpncmd administration must not stay open to the
+# whole internet. SoftEther's native control is adminip.txt (admin mode
+# only; VPN clients unaffected).
+# --------------------------------------------------------------------- #
+
+def test_admin_source_restriction_writes_loopback_allowlist(tmp_path) -> None:
+    backend = _se_backend()
+    backend._INSTALL_ROOT = str(tmp_path)
+    assert backend.admin_source_restriction(loopback_only=True) is True
+    adminip = tmp_path / "adminip.txt"
+    assert adminip.read_text(encoding="utf-8") == "127.0.0.1\n::1\n"
+    # idempotent: second call reports no change
+    assert backend.admin_source_restriction(loopback_only=True) is False
+    # lifting the restriction removes OUR file...
+    assert backend.admin_source_restriction(loopback_only=False) is True
+    assert not adminip.exists()
+
+
+def test_admin_source_restriction_keeps_an_operator_authored_allowlist(tmp_path) -> None:
+    """An admin who wrote their own adminip.txt keeps it: the driver only
+    removes the exact payload it wrote itself."""
+    backend = _se_backend()
+    backend._INSTALL_ROOT = str(tmp_path)
+    adminip = tmp_path / "adminip.txt"
+    adminip.write_text("203.0.113.7\n", encoding="utf-8")
+    assert backend.admin_source_restriction(loopback_only=False) is False
+    assert adminip.read_text(encoding="utf-8") == "203.0.113.7\n"
+
+
+def test_admin_source_restriction_skips_a_remote_server(tmp_path) -> None:
+    backend = _se_backend()
+    backend.server = "vpn.example.test"
+    backend._INSTALL_ROOT = str(tmp_path)
+    assert backend.admin_source_restriction(loopback_only=True) is False
+    assert not (tmp_path / "adminip.txt").exists()
+
+
+def test_driver_restricts_adminip_when_native_protocol_is_not_granted() -> None:
+    calls: list[bool] = []
+
+    class RecordingBackend(_CloneAwareBackend):
+        def __init__(self):
+            super().__init__(openvpn=False, sstp=False)
+            self.listeners = {5555}
+
+        def admin_source_restriction(self, *, loopback_only):
+            calls.append(loopback_only)
+            return True
+
+    backend = RecordingBackend()
+    driver, _ = _driver(backend=backend)           # feature_softether False
+    asyncio.run(driver.start())
+    assert calls == [True], calls
+
+    calls.clear()
+    driver2, _ = _driver({"feature_softether": True}, backend=backend)
+    asyncio.run(driver2.start())
+    assert calls == [False], calls

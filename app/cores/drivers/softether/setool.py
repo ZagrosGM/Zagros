@@ -289,3 +289,38 @@ def parse_session_list(text: str) -> list[SESession]:
             source_host=source or None or "", raw=row,
         ))
     return sessions
+
+
+@dataclass(frozen=True, slots=True)
+class ListenerList:
+    """Server-wide TCP listeners per ``ListenerList``.
+
+    ``ports`` = the TCP ports the daemon is actually listening on right now.
+    Factory SoftEther ships 992, 1194, 5555 and 443 — the driver prunes the
+    ones no enabled feature needs, but a prune that was never FLUSHED to
+    vpn_server.config comes back as soon as the process restarts (issue #5
+    bug E), so the live list — not a one-time settings flag — is the truth.
+    """
+
+    ports: tuple[int, ...]
+
+
+_LISTENER_ROW = re.compile(r"^Listener\s+(\d+)\b", re.IGNORECASE)
+
+
+def parse_listener_list(text: str) -> ListenerList:
+    """Parse ``ListenerList`` console output → the live TCP listener ports.
+
+    vpncmd prints one listener per line as ``Listener 992`` (newer builds add
+    a ``|TCP|`` style column after it); the leading number is stable across
+    locales, so it is matched positionally.
+    """
+    ports: list[int] = []
+    for raw in (text or "").splitlines():
+        match = _LISTENER_ROW.match(raw.strip())
+        if not match:
+            continue
+        port = int(match.group(1))
+        if 1 <= port <= 65535 and port not in ports:
+            ports.append(port)
+    return ListenerList(ports=tuple(sorted(ports)))

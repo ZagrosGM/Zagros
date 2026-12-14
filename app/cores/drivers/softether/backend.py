@@ -463,6 +463,11 @@ class LocalSoftEtherBackend:
         self._cmd("Flush", hub=False)
 
     _ADMINIP_LOOPBACK = "127.0.0.1\n::1\n"
+    #: files beside vpnserver that survive a runtime (re)install. adminip.txt is
+    #: the operator's administration allowlist written by
+    #: :meth:`admin_source_restriction` — replacing the runtime must not drop
+    #: it, or the loopback-only hardening would silently disappear on upgrade.
+    _PRESERVE_ON_INSTALL = ("vpn_server.config", "lang.config", "adminip.txt")
 
     def _local_admin_dir(self) -> str | None:
         """Directory the local daemon reads ``adminip.txt`` from, or None.
@@ -1100,7 +1105,7 @@ class LocalSoftEtherBackend:
                 os.chmod(os.path.join(stage, name), 0o755)
             # Preserve only server identity. Per-outbound vpnclient state lives
             # under its private policy runtime and is always derived/recreated.
-            for name in ("vpn_server.config", "lang.config"):
+            for name in self._PRESERVE_ON_INSTALL:
                 old = os.path.join(root, name)
                 if os.path.isfile(old):
                     shutil.copy2(old, os.path.join(stage, name))
@@ -1446,7 +1451,7 @@ class LocalSoftEtherBackend:
             )
             for name in libs:
                 shutil.copy2(os.path.join(build_dir, name), os.path.join(stage, name))
-            for name in ("vpn_server.config", "lang.config"):
+            for name in self._PRESERVE_ON_INSTALL:
                 old = os.path.join(root, name)
                 if os.path.isfile(old):
                     shutil.copy2(old, os.path.join(stage, name))

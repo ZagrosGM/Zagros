@@ -22,6 +22,8 @@ import os
 import logging
 import re
 import secrets
+import shlex
+import subprocess
 from datetime import datetime, timezone
 from collections.abc import AsyncIterator
 from typing import Any, ClassVar
@@ -69,6 +71,78 @@ case "${{script_type:-}}" in
     ;;
 esac
 """
+
+
+def _rule_mentions_subnet(spec: list[str], subnet: str) -> bool:
+    """True when an ``iptables -S`` spec is scoped to *subnet*.
+
+    The listener network hook writes ``-s <subnet>`` / ``-d <subnet>`` with
+    the CIDR form of the listener's tunnel network; ``iptables -S`` echoes
+    the exact same token. Only rules carrying one of THIS core's listener
+    subnets are ever considered.
+    """
+    for index, token in enumerate(spec[:-1]):
+        if token in ("-s", "-d", "--source", "--destination") and spec[index + 1] == subnet:
+            return True
+    return False
+
+
+def _sweep_openvpn_firewall(subnets: list[str], *, runner=subprocess.run) -> int:
+    """Remove leftover OpenVPN listener-hook iptables rules (issue #7).
+
+    Each redirect-gateway listener's network hook adds exactly three rules
+    per tunnel subnet::
+
+        -A FORWARD -i <dev> -s <subnet> -j ACCEPT
+        -A FORWARD -o <dev> -d <subnet> -j ACCEPT
+        -A POSTROUTING -s <subnet> -o <iface> -j MASQUERADE
+
+    The ``down`` hook removes them, but a SIGKILLed daemon, a crashed
+    container or a renamed device (``dev tun`` without a fixed ``dev-node``
+    gives tun0 → tun1 on the next boot, so the old rules' ``-i tun0`` no
+    longer matches) leaves them behind. They are scoped to the listener
+    subnet, so deleting every rule whose ``-s``/``-d`` equals one of THIS
+    core's listener subnets cannot steal another core's state.
+
+    Returns the number of rules removed. Missing iptables is not an error
+    (the core may never have run on this host).
+    """
+    if not subnets:
+        return 0
+    removed = 0
+    for table, chain in (("filter", "FORWARD"), ("nat", "POSTROUTING")):
+        try:
+            result = runner(
+                ["iptables", "-t", table, "-S", chain],
+                capture_output=True, text=True,
+            )
+        except FileNotFoundError:
+            continue
+        if result.returncode:
+            continue
+        for line in (result.stdout or "").splitlines():
+            line = line.strip()
+            if not line.startswith("-A "):
+                continue
+            try:
+                spec = shlex.split(line)
+            except ValueError:
+                continue
+            if not any(_rule_mentions_subnet(spec, subnet) for subnet in subnets):
+                continue
+            # spec[0] == "-A"; delete every duplicate of the exact rule
+            delete = ["iptables", "-t", table, "-D", *spec[1:]]
+            for _ in range(16):
+                try:
+                    if runner(delete, capture_output=True, text=True).returncode:
+                        break
+                except FileNotFoundError:
+                    break
+                removed += 1
+    if removed:
+        logger.info("openvpn: swept %d leftover firewall rule(s) for subnets %s",
+                    removed, ", ".join(subnets))
+    return removed
 
 
 class OpenVPNDriver(BaseCoreDriver):
@@ -853,8 +927,32 @@ want_pass="${creds#*:}"
     async def install(self) -> None:
         await asyncio.to_thread(self._backend.install_packages)
 
+    def _listener_subnets(self) -> list[str]:
+        """CIDR network of every configured listener (the scope the network
+        hooks write their firewall rules for)."""
+        subnets: list[str] = []
+        for listener in self._listeners():
+            try:
+                network = ipaddress.ip_network(
+                    f"{listener['subnet']}/{listener['netmask']}", strict=False)
+            except ValueError:
+                continue
+            subnets.append(str(network))
+        return subnets
+
     async def uninstall(self, purge: bool = False) -> None:
         await asyncio.to_thread(self._backend.stop)
+        # issue #7: the listener network hooks' FORWARD/NAT rules outlive a
+        # killed daemon (unclean stop, SIGKILLed container, or a renamed tun
+        # device so the down-hook's `-i $dev` no longer matches). Sweep every
+        # rule scoped to THIS core's listener subnets — nothing else is
+        # touched, so a co-installed VPN's rules stay intact.
+        subnets = self._listener_subnets()
+        if subnets:
+            try:
+                await asyncio.to_thread(_sweep_openvpn_firewall, subnets)
+            except Exception as exc:  # noqa: BLE001 — teardown must not abort
+                logger.warning("openvpn: firewall sweep failed: %s", exc)
 
     # ------------------------------------------------------------------ #
     # live authentication (management-client-auth)

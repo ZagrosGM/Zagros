@@ -2632,7 +2632,7 @@ async def _template_sample_context(runtime, request: Request | None = None):
     brand, app_name, support_url, lang = "Zagros", "Zagros", None, "fa"
     try:
         settings = await runtime.portal_settings.get_portal_settings()
-        brand, app_name = settings.brand, settings.app_name
+        brand, app_name = settings.effective_brand(), settings.app_name
         support_url, lang = settings.support_url, settings.default_lang or "fa"
         base = (settings.normalize().public_base_url() or "").rstrip("/")
     except Exception:  # noqa: BLE001 — a sample is a sample

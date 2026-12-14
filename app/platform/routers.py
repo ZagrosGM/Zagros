@@ -1047,9 +1047,15 @@ async def _cascade_grants(runtime, core_id: str) -> None:
     """Item 6: an applied document may have REMOVED inbounds — cascade the
     change into materialized grants (prune dangling tags / revoke empty
     accounts) so a later User Edit can never die on a ghost tag. Runs AFTER
-    the document persisted (the catalog reads the store)."""
+    the document persisted (the catalog reads the store).
+
+    Issue #13: a document that ADDED inbounds must not silently grant the
+    new tag to every user of its protocol (unpermitted admins' users, and
+    users with an explicit selection, included) — the exclusion sweep runs
+    here too, right after the add is visible in the catalog."""
     try:
         from app.platform.provisioning import (
+            apply_new_inbound_exclusions,
             reconcile_accounts_after_inbound_change,
         )
 
@@ -1058,6 +1064,16 @@ async def _cascade_grants(runtime, core_id: str) -> None:
             logger.info("studio apply on %s — grant cascade: %s", core_id, report)
     except Exception as exc:  # noqa: BLE001 — never mask a successful apply
         logger.warning("post-apply grant cascade failed on %s: %s", core_id, exc)
+    try:
+        from app.platform.provisioning import apply_new_inbound_exclusions
+
+        exclusions = await apply_new_inbound_exclusions(runtime, core_id)
+        if exclusions.get("users"):
+            logger.info("studio apply on %s — new-inbound exclusions: %s",
+                        core_id, exclusions)
+    except Exception as exc:  # noqa: BLE001 — never mask a successful apply
+        logger.warning("post-apply new-inbound exclusion sweep failed on %s: %s",
+                       core_id, exc)
 
 
 def _studio_error(exc: StudioError) -> HTTPException:

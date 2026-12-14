@@ -598,3 +598,177 @@ async def reconcile_accounts_after_inbound_change(runtime, core_id: str) -> dict
             logger.warning("inbound cascade failed for %s on %s: %s",
                            acc["account_id"], core_id, exc)
     return dict(report)
+
+
+# --------------------------------------------------------------------------- #
+# issue #13 — a new inbound is auto-granted to every user of its protocol
+# --------------------------------------------------------------------------- #
+#: settings-KV key holding the tag set the panel has already accounted for.
+#: A tag present in the catalog but ABSENT here is "new": the exclusions
+#: recorded for it below are what stops the silent auto-grant.
+INBOUND_SEEN_KEY = "inbound_selection_seen"
+
+
+def _permissions_document(raw: Any) -> Any:
+    """Decode ``Admin.permissions``: the legacy column is TEXT carrying the
+    JSON document; the pydantic layer decodes it elsewhere."""
+    if isinstance(raw, str):
+        import json
+
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return None
+    return raw
+
+
+def _permits_inbound(admin: Any, allowed_cache: dict[int, set[str] | None],
+                     admin_id: Any) -> tuple[bool, set[str] | None]:
+    """(is_restricted, allowed tags or None) for one legacy admin row."""
+    if admin_id is None:
+        return False, None
+    if admin_id not in allowed_cache:
+        from app import admin_permissions as ap
+
+        allowed = ap.allowed_inbounds(_permissions_document(
+            getattr(admin, "permissions", None)))
+        allowed_cache[admin_id] = (
+            None if (allowed is None or getattr(admin, "is_sudo", False))
+            else set(allowed))
+    allowed = allowed_cache[admin_id]
+    return allowed is not None, allowed
+
+
+async def apply_new_inbound_exclusions(runtime, core_id: str) -> dict:
+    """Issue #13: an inbound created later must not silently join users that
+    never selected it.
+
+    Xray access is stored as EXCLUSIONS (``User.inbounds`` = every current
+    inbound of the protocol minus the tags excluded at the user's last
+    write), so a tag that appears afterwards is in nobody's exclusion list
+    and every user of the protocol holds it. That auto-grant:
+
+    * hands a restricted admin's users an inbound that admin may not grant
+      (and the admin's next edit of such a user answers 422 because the
+      inbounds it just read include a tag outside its permission list);
+    * overrides an EXPLICIT inbound selection the user was created /
+      edited with (by hand, by API, or from a template).
+
+    The fix runs on every inbound change (and seeds itself at boot): compare
+    the live catalog's tags for the core with the set this panel has already
+    accounted for (``INBOUND_SEEN_KEY`` in the settings KV). For every NEW
+    xray tag:
+
+    * users of an admin whose permission list does NOT contain the tag get
+      it appended to their exclusions (never auto-granted);
+    * users with an EXPLICIT selection on that protocol (their proxy already
+      carries exclusions — the wildcard ``{protocol: []}`` carries none) get
+      the new tag excluded too, so their selection stays exactly what they
+      asked for;
+    * users of unrestricted admins with the wildcard selection keep the
+      historical behaviour (they receive the new inbound).
+
+    Returns a small report (also persisted: the seen set moves forward).
+    """
+    from app.platform import settings_kv
+
+    if core_id != LEGACY_CORE_ID:
+        return {"skipped": "not an xray inbound change"}
+    try:
+        groups = await build_inbound_catalog(runtime)
+    except Exception as exc:  # noqa: BLE001 — catalog outage must not break a save
+        logger.warning("issue #13: catalog read failed on %s: %s", core_id, exc)
+        return {"skipped": f"catalog unavailable: {exc}"}
+    group = next((g for g in groups if g.core_id == core_id), None)
+    if group is None:
+        return {"skipped": "core not in the catalog"}
+    current = {str(i.tag): str(getattr(i, "protocol", "") or "")
+               for i in group.inbounds if str(i.tag)}
+    seen_raw = settings_kv.load(runtime.session_factory, INBOUND_SEEN_KEY, None)
+    if not isinstance(seen_raw, dict) or core_id not in seen_raw:
+        # First observation on this panel (fresh install / upgrade): nothing
+        # to diff against yet — this boot/reconcile only records the baseline.
+        settings_kv.save(runtime.session_factory, INBOUND_SEEN_KEY,
+                         {**({} if not isinstance(seen_raw, dict) else seen_raw),
+                          core_id: sorted(current)})
+        return {"seeded": len(current)}
+    seen = set(seen_raw.get(core_id) or [])
+    new = set(current) - seen
+    now_seen = {**seen_raw, core_id: sorted(current)}
+    # Persist the new baseline FIRST: a crash mid-sweep must not re-run the
+    # (idempotent) sweep twice or, worse, re-detect nothing later.
+    settings_kv.save(runtime.session_factory, INBOUND_SEEN_KEY, now_seen)
+    if not new:
+        return {"new": 0}
+
+    from app.db import GetDB
+    from app.db.models import ProxyInbound, User
+
+    new_by_proto: dict[str, set[str]] = {}
+    for tag in new:
+        new_by_proto.setdefault(current.get(tag, ""), set()).add(tag)
+
+    report = {"new": len(new), "users": 0, "excluded": 0}
+
+    def _sweep() -> None:
+        with GetDB() as db:
+            # Resolve/create the exclusion rows up front WITHOUT the
+            # commit-per-row of crud.get_or_create_inbound: a commit inside
+            # the loop expires every loaded collection and the in-flight
+            # append to proxy.excluded_inbounds is silently lost.
+            rows: dict[str, ProxyInbound] = {}
+            for tag in sorted(new):
+                row = db.query(ProxyInbound).filter(ProxyInbound.tag == tag).first()
+                if row is None:
+                    row = ProxyInbound(tag=tag)
+                    db.add(row)
+                rows[tag] = row
+            db.flush()
+
+            allowed_cache: dict[int, set[str] | None] = {}
+            for dbuser in db.query(User).all():
+                owner = getattr(dbuser, "admin", None)
+                owner_id = getattr(owner, "id", None)
+                restricted, allowed = _permits_inbound(owner, allowed_cache, owner_id)
+                changed = False
+                for proxy in dbuser.proxies:
+                    # NB: proxy.type is a ProxyTypes (str-enum). Do NOT
+                    # str() it — Python 3.11+ renders the member name
+                    # ("ProxyTypes.VLESS"); the str value compares/hashes
+                    # equal to "vless" directly, which is the dict key.
+                    proto_new = new_by_proto.get(proxy.type, set())
+                    if not proto_new:
+                        continue
+                    exclude: set[str] = set()
+                    # (1) the owning admin may not grant them
+                    if allowed is not None:
+                        exclude |= {t for t in proto_new if t not in allowed}
+                    # (2) EXPLICIT selection at the user's last write: any
+                    # exclusion rows on this proxy mean an explicit pick
+                    # (the "all" wildcard stores none).
+                    if proxy.excluded_inbounds:
+                        exclude |= proto_new
+                    if not exclude:
+                        continue
+                    present = {row.tag for row in proxy.excluded_inbounds}
+                    missing = sorted(exclude - present)
+                    if not missing:
+                        continue
+                    for tag in missing:
+                        proxy.excluded_inbounds.append(rows[tag])
+                    changed = True
+                    report["excluded"] += len(missing)
+                if changed:
+                    report["users"] += 1
+            if report["users"]:
+                db.commit()
+
+    try:
+        await asyncio.to_thread(_sweep)
+    except Exception as exc:  # noqa: BLE001 — never fail the inbound save
+        logger.warning("issue #13: exclusion sweep failed on %s: %s", core_id, exc)
+        return {**report, "error": str(exc)}
+    if report["users"]:
+        logger.info("issue #13: new inbound(s) %s excluded from %d user(s) on %s",
+                    sorted(new), report["users"], core_id)
+    return report

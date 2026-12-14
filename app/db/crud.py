@@ -920,6 +920,13 @@ def update_user(db: Session, dbuser: User, modify: UserModify) -> User:
     if modify.on_hold_expire_duration is not None:
         dbuser.on_hold_expire_duration = modify.on_hold_expire_duration
 
+    # Issue #14: template link is now patchable. Only when the field was
+    # actually sent (model_fields_set) — 0/null detaches, a positive id
+    # records the link WITHOUT touching limits (apply-template does that).
+    if "template_id" in (getattr(modify, "model_fields_set", None) or set()):
+        raw_template = getattr(modify, "template_id", None)
+        dbuser.template_id = int(raw_template) if raw_template else None
+
     if modify.next_plan is not None:
         dbuser.next_plan = NextPlan(
             data_limit=modify.next_plan.data_limit,
@@ -956,7 +963,12 @@ def reset_user_data_usage(db: Session, dbuser: User) -> User:
 
     dbuser.used_traffic = 0
     dbuser.node_usages.clear()
-    if dbuser.status not in (UserStatus.expired or UserStatus.disabled):
+    # (UserStatus.expired or UserStatus.disabled) evaluated to just
+    # UserStatus.expired — a single status — so a reset re-activated
+    # disabled and on_hold users. Only ``limited`` must become active again:
+    # it was limited by the usage that is now zero.
+    if dbuser.status not in (UserStatus.expired.value, UserStatus.disabled.value,
+                             UserStatus.on_hold.value):
         dbuser.status = UserStatus.active.value
 
     if dbuser.next_plan:
@@ -1011,6 +1023,15 @@ def revoke_user_sub(db: Session, dbuser: User) -> User:
     """
     Revokes the subscription of a user and updates proxies settings.
 
+    Issue #7: the old body generated fresh credentials (``settings.revoke()``)
+    and then saved them through ``update_user()``, whose Zagros-added guard
+    copies the EXISTING id/password back over whatever was passed in — so the
+    rotation was thrown away and only ``sub_revoked_at`` survived. The config
+    credentials (UUID/password) stayed valid forever. The new credentials are
+    now written straight onto the proxy rows (exactly like the per-protocol
+    ``revoke_credential`` endpoint does), so revoking the subscription really
+    cuts off the shared configs.
+
     Args:
         db (Session): Database session.
         dbuser (User): The user object whose subscription is to be revoked.
@@ -1018,13 +1039,16 @@ def revoke_user_sub(db: Session, dbuser: User) -> User:
     Returns:
         User: The updated user object.
     """
+    from app.models.proxy import ProxySettings
+
     dbuser.sub_revoked_at = datetime.utcnow()
 
-    user = UserResponse.model_validate(dbuser)
-    for proxy_type, settings in user.proxies.copy().items():
-        settings.revoke()
-        user.proxies[proxy_type] = settings
-    dbuser = update_user(db, dbuser, user)
+    for dbproxy in list(dbuser.proxies):
+        proxy_type = getattr(dbproxy.type, "value", dbproxy.type)
+        settings = ProxySettings.from_dict(proxy_type, dict(dbproxy.settings or {}))
+        settings.revoke()  # new uuid / password
+        dbproxy.settings = settings.dict(no_obj=True)
+        db.add(dbproxy)
 
     db.commit()
     db.refresh(dbuser)
@@ -1654,10 +1678,23 @@ def remove_user_template(db: Session, dbuser_template: UserTemplate):
     """
     Removes a user template from the database.
 
+    Issue #15: users created from a template keep its id after the template
+    is deleted (a stale id means "template was removed"). On SQLite a plain
+    INTEGER PRIMARY KEY reuses the highest deleted rowid, so the NEXT
+    template created received the same id and those old users silently
+    became bound to an unrelated template (its users_count included them and
+    a template sync rewrote their quota/expiry/access). Clearing the link at
+    delete time makes a reused id unfindable — and also protects MySQL/
+    MariaDB pre-8.0, whose AUTO_INCREMENT counter is not persisted across a
+    restart after deleting the highest row.
+
     Args:
         db (Session): Database session.
         dbuser_template (UserTemplate): The user template object to be removed.
     """
+    db.query(User).filter(User.template_id == dbuser_template.id).update(
+        {User.template_id: None}, synchronize_session=False
+    )
     db.delete(dbuser_template)
     db.commit()
 

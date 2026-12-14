@@ -173,3 +173,32 @@ def test_ssh_link_keeps_userinfo_and_reports_tls_overrides():
     assert out[0].content.startswith("ssh://zg-2-test-user-ssh:SSHPASS@203.0.113.9:2022")
     assert any("SNI" in item and "ssh dial link" in item for item in inapplicable), \
         inapplicable
+
+
+def test_default_inbound_security_does_not_raise_a_dial_link_warning():
+    """The DB column default is security='inbound_default' ("leave the
+    inbound's own TLS alone").  On a dial link that defaulted entry used to
+    emit "entry '…': security has no meaning on a l2tp dial link" on every
+    single subscriber link — pure noise."""
+    engine = _engine()
+    notes: list[str] = []
+    out = engine._expand_l2tp_link(
+        _artifact(L2TP), [_entry(security="inbound_default", port=1701)],
+        {}, notes)
+    assert len(out) == 1
+    assert notes == [], notes
+    # an EXPLICIT security override is still reported honestly
+    notes2: list[str] = []
+    engine._expand_l2tp_link(
+        _artifact(L2TP), [_entry(security="tls", port=1701)], {}, notes2)
+    assert any("security has no meaning" in n for n in notes2), notes2
+
+
+def test_default_inbound_security_is_quiet_for_pptp_and_ssh_too():
+    engine = _engine()
+    for content, scheme, port in ((PPTP, "pptp", 1723), (SSH, "ssh", 2022)):
+        notes: list[str] = []
+        engine._expand_link(
+            _artifact(content), [_entry(port=port, security="inbound_default")],
+            {}, notes, section_proto=scheme)
+        assert notes == [], (scheme, notes)

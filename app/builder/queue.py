@@ -26,24 +26,29 @@ LOG_STREAM_CAP = 5000  # worker trims streams to this many entries
 #: RQ's default is :class:`rq.serializers.DefaultSerializer` — **pickle** —
 #: which turns the job hash into a code-execution surface: whoever can write
 #: to Redis can have the build worker (root, host network, worker token)
-#: unpickle arbitrary objects, and the panel unpickles job data too. The
-#: default stays pickle only because a deployed worker image must agree with
-#: the panel; an operator (or the installer, once the worker image ships the
-#: same setting) can switch both sides to JSON with::
+#: unpickle arbitrary objects, and the panel unpickles job data too
+#: (issue #5 / security report #20, finding 3: "RQ pickle → RCE"). The panel
+#: therefore **defaults to JSON** (``rq.serializers.JSONSerializer``): the
+#: job payload is plain data and `json.loads` can never execute code.
 #:
-#:     ZAGROS_BUILD_QUEUE_SERIALIZER=json
+#: An operator whose worker image is still pickle-only can opt out with::
 #:
-#: Reads are dual-mode in either direction, so a switch does not strand jobs
-#: that are already queued.
+#:     ZAGROS_BUILD_QUEUE_SERIALIZER=pickle
+#:
+#: Reads are dual-mode in either direction, so a switch never strands jobs
+#: that are already queued (``_fetch_job`` tries the configured serializer
+#: first and the other one second). The worker must be started with the
+#: SAME setting where its image reads this variable.
 _SERIALIZER_ENV = "ZAGROS_BUILD_QUEUE_SERIALIZER"
 _JSON = "json"
+_PICKLE = "pickle"
 
 
 def _serializer_name() -> str:
     raw = (os.environ.get(_SERIALIZER_ENV) or "").strip().lower()
-    if raw in ("json", "1", "true", "yes"):
-        return _JSON
-    return "pickle"
+    if raw in ("pickle", "0", "false", "no", "off"):
+        return _PICKLE
+    return _JSON
 
 
 def _serializer_classes() -> tuple[type | None, type | None]:
@@ -54,8 +59,8 @@ def _serializer_classes() -> tuple[type | None, type | None]:
         from rq.serializers import JSONSerializer
     except Exception:  # pragma: no cover - very old rq
         logger.warning(
-            "%s=json requested but rq has no JSONSerializer; using the default",
-            _SERIALIZER_ENV)
+            "rq has no JSONSerializer; falling back to RQ's default (pickle). "
+            "Upgrade rq to remove the pickle code-execution surface.")
         return None, None
     return JSONSerializer, None
 

@@ -698,7 +698,13 @@ class HostSettingsEngine:
                                 ("path", "a path"),
                                 ("fragment_setting", "fragment"),
                                 ("noise_setting", "noise")):
-                if getattr(entry, attr, None):
+                value = getattr(entry, attr, None)
+                if attr == "security" and value in _KEEP_SECURITY:
+                    # "inbound_default" (the column default) means "leave the
+                    # inbound's own TLS alone" — warning about it on every dial
+                    # link is noise.
+                    continue
+                if value:
                     inapplicable.append(
                         f"entry '{name}': {label} has no meaning on a "
                         f"{dial} dial link")

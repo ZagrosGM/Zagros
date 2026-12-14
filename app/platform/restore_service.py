@@ -73,6 +73,39 @@ def save_upload(source_path: str | os.PathLike[str], name: str,
     return target
 
 
+def save_uploads(items: "list[tuple[str | os.PathLike[str], str]]",
+                 data_dir: str | os.PathLike[str] | None = None) -> list[Path]:
+    """Move several uploaded files into ONE private staging directory.
+
+    Parts of one archive, or the db+data bundles of one backup set, must end
+    up side by side so they can be joined/merged before the restore. One
+    request = one staging directory (``discard()`` on any one of the returned
+    paths removes the whole upload).
+    """
+    root = staging_root(data_dir)
+    stamp = time.strftime("%Y%m%d-%H%M%SZ", time.gmtime())
+    target_dir = root / f".staging-{stamp}-{os.getpid()}"
+    if target_dir.exists():
+        shutil.rmtree(target_dir)
+    target_dir.mkdir(parents=True, mode=0o700)
+    staged: list[Path] = []
+    for source_path, name in items:
+        target = target_dir / _safe_filename(name)
+        if target.exists():  # same file name uploaded twice — keep both
+            stem, suffix = os.path.splitext(target.name)
+            counter = 1
+            while target.exists():
+                target = target_dir / f"{stem}-{counter}{suffix}"
+                counter += 1
+        shutil.move(str(source_path), str(target))
+        try:
+            os.chmod(target, 0o600)
+        except OSError:  # pragma: no cover
+            pass
+        staged.append(target)
+    return staged
+
+
 def _safe_filename(name: str) -> str:
     """Keep the uploaded name, extension included.
 
@@ -89,6 +122,61 @@ def discard(staging_file: Path) -> None:
     parent = Path(staging_file).parent
     if parent.is_dir() and parent.name.startswith(".staging-"):
         shutil.rmtree(parent, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- #
+# multi-archive inputs
+# --------------------------------------------------------------------------- #
+def resolve_inputs(paths: "Path | str | list[Path | str] | tuple[Path | str, ...]",
+                   *, source: str = "zagros") -> tuple[Path, list[str]]:
+    """Turn what the operator uploaded into the ONE archive to restore.
+
+    The backup service now delivers big archives as several Telegram files:
+    a database bundle, a data bundle and/or ``.part-NNN`` slices of either.
+    A restore must accept that upload exactly as it arrived, so:
+
+    1. parts of one archive are joined (``backup_store.assemble_inputs`` —
+       complete-set check + sha256 verification);
+    2. database + data bundles are combined into one archive
+       (``backup_store.merge_bundles``).
+
+    A single plain archive passes through untouched (plus ``notes``).
+    Raises :class:`RestoreError` when the upload is incomplete or corrupt.
+    """
+    if isinstance(paths, (str, os.PathLike)):
+        items = [Path(paths)]
+    else:
+        items = [Path(p) for p in paths]
+    items = [p for p in items if p.is_file()]
+    if not items:
+        raise RestoreError("no uploaded archive to restore")
+    if len(items) == 1 and not backup_store.is_part_file(items[0]):
+        return items[0], []
+
+    notes: list[str] = []
+    try:
+        archives, join_notes = backup_store.assemble_inputs(items)
+        notes.extend(join_notes)
+    except backup_store.BackupError as exc:
+        raise RestoreError(str(exc)) from exc
+
+    if len(archives) == 1:
+        return archives[0], notes
+
+    if source == "zagros":
+        try:
+            merged, merge_notes = backup_store.merge_bundles(archives)
+        except backup_store.BackupError as exc:
+            raise RestoreError(str(exc)) from exc
+        notes.extend(merge_notes)
+        return merged, notes
+
+    # Foreign sources: more than one complete archive is ambiguous — name
+    # them and let the operator pick one.
+    names = ", ".join(p.name for p in archives)
+    raise RestoreError(
+        f"several archives were uploaded ({names}) — upload the one to "
+        f"import from {source}")
 
 
 def _extract(archive: Path, dest: Path) -> list[str]:
@@ -145,21 +233,41 @@ class RestoreReport:
 # --------------------------------------------------------------------------- #
 # inspection (no writes)
 # --------------------------------------------------------------------------- #
-def inspect(archive: Path, source: str, *,
+def inspect(archive: "Path | str | list[Path | str] | tuple[Path | str, ...]",
+            source: str, *,
             session_factory=None, cipher=None, users_repo=None,
             legacy_session_factory=None) -> RestoreReport:
-    """Report what a restore would do; writes nothing (except staging)."""
-    report = RestoreReport(source=source, archive=Path(archive).name, dry_run=True)
+    """Report what a restore would do; writes nothing (except staging).
+
+    *archive* may be several files: the part slices / the db+data bundles the
+    Telegram delivery sent. They are joined and verified first (see
+    :func:`resolve_inputs`); a refusal is reported as ``ok=False``.
+    """
+    try:
+        resolved, notes = resolve_inputs(archive, source=source)
+    except RestoreError as exc:
+        report = RestoreReport(
+            source=source,
+            archive=", ".join(Path(p).name for p in (
+                [archive] if isinstance(archive, (str, os.PathLike))
+                else list(archive))),
+            dry_run=True, ok=False)
+        report.warnings.append(str(exc))
+        report.steps.append("the upload was NOT accepted — nothing will be restored")
+        report.restart = {"required": False, "reason": "the upload was not accepted"}
+        return report
+    report = RestoreReport(source=source, archive=resolved.name, dry_run=True)
+    report.steps.extend(notes)
     if source == "zagros":
         # A Zagros *backup archive* goes through the swap/full path. Anything
         # else the operator realistically uploads — a bare platform sqlite
         # (zagros.db), a zip holding one, a .sql dump — is not an error: it
         # imports at row level like a foreign panel would (inspect previews it).
         try:
-            backup_store.meta_of(Path(archive))
+            backup_store.meta_of(resolved)
         except Exception:  # noqa: BLE001 — not our archive format
             try:
-                return _inspect_foreign(Path(archive), "zagros", report,
+                return _inspect_foreign(resolved, "zagros", report,
                                         session_factory=session_factory,
                                         cipher=cipher, users_repo=users_repo,
                                         legacy_session_factory=legacy_session_factory,
@@ -169,10 +277,10 @@ def inspect(archive: Path, source: str, *,
             except Exception as exc:  # noqa: BLE001 — a refusal is an answer, not a 500
                 raise RestoreError(f"this file cannot be imported as a Zagros "
                                    f"database: {exc}") from exc
-        return _inspect_zagros(Path(archive), report)
+        return _inspect_zagros(resolved, report)
     if source not in restore_sources.FOREIGN_SOURCES:
         raise RestoreError(f"unsupported restore source: {source}")
-    return _inspect_foreign(Path(archive), source, report,
+    return _inspect_foreign(resolved, source, report,
                             session_factory=session_factory, cipher=cipher,
                             users_repo=users_repo,
                             legacy_session_factory=legacy_session_factory,
@@ -440,7 +548,8 @@ def restore_foreign(archive: Path, source: str, *, session_factory, cipher,
 # --------------------------------------------------------------------------- #
 # zagros restore
 # --------------------------------------------------------------------------- #
-def restore_zagros(archive: Path, *, data_dir: str | os.PathLike[str],
+def restore_zagros(archive: "Path | str | list[Path | str] | tuple[Path | str, ...]",
+                   *, data_dir: str | os.PathLike[str],
                    database_url: str | None, legacy_database_url: str | None = None,
                    config_dir: str | os.PathLike[str] | None = None,
                    allow_config: bool = True,
@@ -448,13 +557,19 @@ def restore_zagros(archive: Path, *, data_dir: str | os.PathLike[str],
                    legacy_session_factory=None) -> RestoreReport:
     """Restore our own archive and request a restart to pick it up.
 
+    *archive* may also be a list of uploaded files — the ``.part-NNN`` slices
+    and/or the db+data bundles the backup service delivered. They are joined
+    and verified before anything is touched (see :func:`resolve_inputs`).
+
     The fast path swaps the database files back. That only works when this
     panel runs the same engine the archive was taken from — a panel on MySQL
     cannot adopt a SQLite file, so there the rows are imported through the
     migration pipeline instead (and the report says which happened).
     """
-    archive = Path(archive)
+    resolved, notes = resolve_inputs(archive, source="zagros")
+    archive = Path(resolved)
     report = RestoreReport(source="zagros", archive=archive.name, dry_run=False)
+    report.steps.extend(notes)
     # Not a Zagros backup archive (bare sqlite / zip holding one / sql dump)?
     # Apply as a row-level import instead of refusing — same contract inspect
     # previews.

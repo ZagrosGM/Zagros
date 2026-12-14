@@ -145,7 +145,11 @@ _PANEL_NETWORK_PENDING_KEY = "admin.panel.network.pending.v1"
 # shared helpers
 # --------------------------------------------------------------------- #
 
-_SECRETISH = ("secret", "password", "token", "private_key", "privatekey")
+# issue #5 smaller item 4: GET .../cores/{id}/settings returned ipsec_psk in
+# plain text (admin_password was masked, the PSK was not — "psk" was missing
+# from this list). Every credential-shaped setting name must be masked.
+_SECRETISH = ("secret", "password", "token", "private_key", "privatekey",
+              "psk", "passphrase")
 
 
 def _mask_settings(settings: dict[str, Any]) -> dict[str, Any]:
@@ -714,8 +718,11 @@ async def cores_settings_put(core_id: str, body: CoreSettingsBody,
     before = {k: driver.settings.get(k) for k in clean}
     driver.settings.update(clean)
     await runtime.core_manager.persist_settings(core_id)
+    # The audit trail is readable by every sudo admin; never store raw
+    # secrets (admin_password, ipsec_psk, ...) in it — mask like the GET.
     _audit(runtime, "core.settings.update", target=core_id,
-           detail={"before": before, "after": clean}, request=request)
+           detail={"before": _mask_settings(before),
+                   "after": _mask_settings(clean)}, request=request)
     # restart so the running process picks the values up (honour the core's
     # lifecycle: a stopped core stays stopped)
     was_running = manager.state_of(core_id) == CoreState.RUNNING
@@ -3842,9 +3849,14 @@ async def users_apply_template(
 
     Applies the template's quota, expiry duration and core access in one
     pass (full-state grants: cores the template does not mention are
-    revoked). Xray-only templates report skipped — the legacy proxy sets
-    are per-user credentials, silently rewriting them would drop keys.
-    Non-sudo admins may only touch their own users.
+    revoked). The template link (``template_id``) is recorded on every
+    touched user.
+
+    What is NOT applied is the Xray (legacy) inbound selection: the legacy
+    proxy sets are per-user credentials and the panel does not rewrite
+    them here, so an Xray-only template still applies its quota/expiry/
+    link but leaves the users' Xray proxies and inbound exclusions as they
+    are. Non-sudo admins may only touch their own users.
     """
     from datetime import datetime, timedelta
     from app.db import GetDB, crud
@@ -4355,35 +4367,90 @@ async def run_backup_service(runtime=Depends(get_runtime)):
 
 # ----------------------------------------------------------------- restore --
 @zagros_admin_router.post("/restore/upload")
-async def upload_restore_archive(file: UploadFile = File(...),
+async def upload_restore_archive(file: list[UploadFile] | None = File(None),
+                                 files: list[UploadFile] | None = File(None),
                                  source: str = Form("zagros"),
                                  runtime=Depends(get_runtime)):
-    """Stage an uploaded archive. Nothing is restored yet — inspect first."""
+    """Stage uploaded archive(s). Nothing is restored yet — inspect first.
+
+    Accepts one file or several: the ``.part-NNN`` slices and/or the db+data
+    bundles a Telegram delivery split into, or a plain single archive (the
+    original contract — ``staged`` stays the path of that one file).
+    """
     from app.platform import restore_service, restore_sources
 
+    uploads = [*(file or []), *(files or [])]
+    if not uploads:
+        raise HTTPException(400, "no file was uploaded")
     if source not in restore_sources.SOURCES:
         raise HTTPException(400, f"unsupported source: {source}")
     data_dir = _backup_data_dir(runtime)
-    suffix = ".tar.gz"
     tmp_dir = restore_service.staging_root(data_dir)
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    tmp_path = tmp_dir / f".upload-{os.getpid()}-{int(time.time())}{suffix}"
+    stamp = f"{os.getpid()}-{int(time.time() * 1000)}"
+    staged_inputs: list[tuple[Path, str]] = []
+    total = 0
     try:
-        written = 0
-        with tmp_path.open("wb") as handle:
-            while chunk := await file.read(1024 * 1024):
-                written += len(chunk)
-                if written > restore_service.MAX_UPLOAD_BYTES:
-                    raise HTTPException(413, "archive is too large")
-                handle.write(chunk)
-    finally:
-        await file.close()
-    if written == 0:
-        tmp_path.unlink(missing_ok=True)
-        raise HTTPException(400, "uploaded file is empty")
-    staged = restore_service.save_upload(tmp_path, file.filename or "upload.tar.gz",
-                                         data_dir=data_dir)
-    return {"staged": str(staged), "source": source, "bytes": written}
+        for index, upload in enumerate(uploads):
+            tmp_path = tmp_dir / f".upload-{stamp}-{index}.bin"
+            try:
+                written = 0
+                with tmp_path.open("wb") as handle:
+                    while chunk := await upload.read(1024 * 1024):
+                        written += len(chunk)
+                        total += len(chunk)
+                        if written > restore_service.MAX_UPLOAD_BYTES:
+                            raise HTTPException(413, f"{upload.filename}: archive is too large")
+                        if total > restore_service.MAX_UPLOAD_BYTES * 4:
+                            raise HTTPException(413, "the upload is too large")
+                        handle.write(chunk)
+            finally:
+                await upload.close()
+            if written == 0:
+                tmp_path.unlink(missing_ok=True)
+                raise HTTPException(400, f"{upload.filename or 'file'} is empty")
+            staged_inputs.append((tmp_path, upload.filename or "upload.tar.gz"))
+    except HTTPException:
+        for path, _name in staged_inputs:
+            path.unlink(missing_ok=True)
+        raise
+
+    staged_paths = restore_service.save_uploads(staged_inputs, data_dir=data_dir)
+    if len(staged_paths) == 1:
+        return {"staged": str(staged_paths[0]), "source": source, "bytes": total,
+                "files": [str(staged_paths[0])]}
+    return {"staged": [str(p) for p in staged_paths], "source": source,
+            "bytes": total, "files": [str(p) for p in staged_paths]}
+
+
+def _staged_list(body: dict) -> list[str]:
+    """``staged`` may be a path or a list of paths (multi-archive upload)."""
+    raw = (body or {}).get("staged")
+    if raw is None:
+        raw = (body or {}).get("files") or []
+    if isinstance(raw, str):
+        raw = [raw] if raw else []
+    return [str(item) for item in raw if str(item)]
+
+
+def _staged_paths(body: dict) -> list[Path]:
+    from app.platform import restore_service
+
+    paths = [Path(item) for item in _staged_list(body)]
+    if not paths:
+        raise HTTPException(404, "staged archive not found — upload it again")
+    missing = [p for p in paths if not p.is_file()]
+    if missing:
+        names = ", ".join(p.name for p in missing)
+        raise HTTPException(404, f"staged archive not found ({names}) — upload it again")
+    # Everything must come from the same staging directory: it is the unit
+    # discard() deletes after the restore.
+    parents = {p.parent for p in paths}
+    if len(parents) > 1:
+        raise HTTPException(
+            400, "the uploaded files belong to different uploads — "
+                 "select them together and upload again")
+    return paths
 
 
 @zagros_admin_router.post("/restore/inspect")
@@ -4393,15 +4460,13 @@ async def inspect_restore_archive(body: dict, runtime=Depends(get_runtime)):
     from app.platform import backup_store, restore_service, restore_sources
 
     source = str((body or {}).get("source") or "zagros")
-    staged = str((body or {}).get("staged") or "")
     if source not in restore_sources.SOURCES:
         raise HTTPException(400, f"unsupported source: {source}")
-    path = Path(staged)
-    if not path.is_file():
-        raise HTTPException(404, "staged archive not found — upload it again")
+    paths = _staged_paths(body)
+    target = paths[0] if len(paths) == 1 else paths
     try:
         report = await asyncio.to_thread(
-            restore_service.inspect, path, source,
+            restore_service.inspect, target, source,
             session_factory=runtime.session_factory, cipher=runtime.cipher,
             users_repo=runtime.users, legacy_session_factory=GetDB)
     except (restore_service.RestoreError, backup_store.BackupError) as exc:
@@ -4419,17 +4484,16 @@ async def apply_restore_archive(body: dict, request: Request,
     from app.platform import backup_store, restore_service, restore_sources
 
     source = str((body or {}).get("source") or "zagros")
-    staged = str((body or {}).get("staged") or "")
     if source not in restore_sources.SOURCES:
         raise HTTPException(400, f"unsupported source: {source}")
-    path = Path(staged)
-    if not path.is_file():
-        raise HTTPException(404, "staged archive not found — upload it again")
+    paths = _staged_paths(body)
+    path = paths[0]
+    target = paths[0] if len(paths) == 1 else paths
 
     try:
         if source == "zagros":
             report = await asyncio.to_thread(
-                restore_service.restore_zagros, path, data_dir=_backup_data_dir(runtime),
+                restore_service.restore_zagros, target, data_dir=_backup_data_dir(runtime),
                 database_url=getattr(runtime, "database_url", None),
                 legacy_database_url=os.environ.get("SQLALCHEMY_DATABASE_URL"),
                 session_factory=runtime.session_factory, cipher=runtime.cipher,

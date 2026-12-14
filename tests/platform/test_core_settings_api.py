@@ -198,3 +198,52 @@ def test_settings_put_keeps_stopped_core_stopped(runtime, stub_core,
         "stub-core", _Body(), runtime=runtime))
     assert out["restarted"] is False and starts == []
     assert stub_core.settings["label"] == "changed"
+
+
+def test_settings_get_masks_the_ipsec_psk_too(runtime, stub_core) -> None:
+    """issue #5 smaller item 4: GET .../cores/{id}/settings returned
+    admin_password masked but ipsec_psk in plain text."""
+    from app.platform import admin_api
+
+    stub_core.settings["ipsec_psk"] = "PSKPSKPSKPSKPSKPSKPSKPS"
+    view = asyncio.run(admin_api.cores_settings_get("stub-core",
+                                                    runtime=runtime))
+    assert view["settings"]["ipsec_psk"] == "set (23 chars)", view["settings"]
+    assert "PSKPSK" not in str(view)
+
+
+def test_settings_put_audit_never_stores_raw_secrets(runtime, stub_core,
+                                                     monkeypatch) -> None:
+    """The audit trail is readable by every sudo admin: a settings update
+    must record the masked form, not admin_password/ipsec_psk raw values."""
+    from app.cores import registry as _registry
+    from app.platform import admin_api
+
+    props = _registry._drivers["stub-core"].metadata.config_schema["properties"]
+    props.setdefault("admin_password", {"type": "string"})
+    props.setdefault("ipsec_psk", {"type": "string"})
+
+    captured: dict = {}
+
+    def fake_audit(rt, action, target="", *, detail=None, request=None):
+        captured.update(detail or {})
+
+    monkeypatch.setattr(admin_api, "_audit", fake_audit)
+
+    async def _persist(core_id):
+        return None
+
+    monkeypatch.setattr(runtime.core_manager, "persist_settings", _persist)
+    from app.cores.types import CoreState
+    runtime.core_manager._states["stub-core"] = CoreState.STOPPED
+
+    class _Body:
+        settings = {"admin_password": "new-secret-value", "ipsec_psk": "P" * 24,
+                    "label": "ok"}
+
+    asyncio.run(admin_api.cores_settings_put("stub-core", _Body(),
+                                             runtime=runtime))
+    assert "new-secret-value" not in str(captured)
+    assert "P" * 24 not in str(captured)
+    assert captured["after"]["label"] == "ok"
+    assert captured["after"]["ipsec_psk"].startswith("set (")

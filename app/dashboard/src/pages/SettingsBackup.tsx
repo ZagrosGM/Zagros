@@ -20,12 +20,14 @@ interface BackupArtifact {
 interface ServiceSettings {
   enabled: boolean; schedule: string; cron: string; at_hour: number; at_minute: number;
   weekday: number; chat_id: string; bot_token: string; has_token: boolean;
-  include_logs: boolean; keep: number; caption: string; description: string;
+  include_logs: boolean; keep: number; delivery: string;
+  caption: string; description: string;
   next_run_at: number | null; telegram_max_bytes: number;
 }
 interface ServiceState {
   last_run_at: number | null; last_status: string; last_size_bytes: number;
   last_archive: string; last_error: string; delivered: boolean;
+  delivery_mode?: string; delivered_parts?: number;
 }
 interface ServicePayload { settings: ServiceSettings; state: ServiceState }
 interface RestoreReport {
@@ -39,6 +41,11 @@ const SOURCES = [
   { id: "marzban", label: "Marzban" },
   { id: "pasarguard", label: "Pasarguard" },
   { id: "3x-ui", label: "3x-ui" },
+] as const;
+
+const DELIVERIES = [
+  { id: "auto", label: "auto — full archive, or slim db + data bundles split to fit Telegram" },
+  { id: "full", label: "full only — never split (fails above 50 MB)" },
 ] as const;
 
 const SCHEDULES = [
@@ -116,11 +123,16 @@ export default function SettingsBackup() {
   });
 
   const runService = useMutation({
-    mutationFn: () => api.post<{ ok: boolean; archive?: string; delivered?: boolean; reason?: string }>(
-      "/zagros/backup/service/run", {}),
+    mutationFn: () => api.post<{
+      ok: boolean; archive?: string; delivered?: boolean; reason?: string;
+      mode?: string; parts?: number;
+    }>("/zagros/backup/service/run", {}),
     onSuccess: (data) => {
-      if (data.delivered) toast.ok(`delivered: ${data.archive}`);
-      else toast.error(data.reason || "backup created but not delivered");
+      if (data.delivered) {
+        const how = data.mode === "full" ? ""
+          : ` (${data.mode === "bundles-split" ? "split bundles" : data.mode}, ${data.parts ?? 0} file${(data.parts ?? 0) === 1 ? "" : "s"})`;
+        toast.ok(`delivered: ${data.archive}${how}`);
+      } else toast.error(data.reason || "backup created but not delivered");
       invalidate();
     },
     onError: (e) => toast.error(e instanceof ApiError ? e.message : t("common.error")),
@@ -128,20 +140,29 @@ export default function SettingsBackup() {
 
   // ---- restore ---- //
   const [source, setSource] = useState<string>("zagros");
-  const [staged, setStaged] = useState<string | null>(null);
+  // `staged` is what the upload returned: a path (one file) or a list of
+  // paths (the .part-NNN slices / the db+data bundles of a split backup).
+  const [staged, setStaged] = useState<string | string[] | null>(null);
   const [stagedName, setStagedName] = useState<string>("");
   const [report, setReport] = useState<RestoreReport | null>(null);
 
   const upload = useMutation({
-    mutationFn: async (file: File) => {
+    mutationFn: async (files: File[]) => {
       const body = new FormData();
-      body.append("file", file);
+      // "file" repeated — the API reads both `file` and `files` lists so a
+      // single upload keeps the original one-field shape.
+      for (const file of files) body.append("file", file);
       body.append("source", source);
-      return api.post<{ staged: string; bytes: number }>("/zagros/restore/upload", body);
+      return api.post<{ staged: string | string[]; bytes: number; files?: string[] }>(
+        "/zagros/restore/upload", body);
     },
-    onSuccess: (data, file) => {
-      setStaged(data.staged); setStagedName(file.name); setReport(null);
-      toast.ok("archive uploaded — inspect before restoring");
+    onSuccess: (data, files) => {
+      setStaged(data.staged);
+      setStagedName(files.map((f) => f.name).join(", "));
+      setReport(null);
+      toast.ok(files.length > 1
+        ? `${files.length} files uploaded — inspect to join & verify before restoring`
+        : "archive uploaded — inspect before restoring");
     },
     onError: (e) => toast.error(e instanceof ApiError ? e.message : t("common.error")),
   });
@@ -222,6 +243,11 @@ export default function SettingsBackup() {
             <Field label={t("archives kept")} hint={t("older ones are pruned")}>
               <Input type="number" min={0} value={settings.keep} onChange={(e) => setForm({ ...settings, keep: Number(e.target.value) })} dir="ltr" />
             </Field>
+            <Field label="backup delivery" hint="what Telegram receives when the archive is above its 50 MB limit">
+              <Select value={settings.delivery} onChange={(e) => setForm({ ...settings, delivery: e.target.value })}>
+                {DELIVERIES.map((d) => <option key={d.id} value={d.id}>{d.label}</option>)}
+              </Select>
+            </Field>
             <Field label={t("Telegram caption")} hint={t("short label sent with every backup — e.g. Tehran main panel")}>
               <Input value={settings.caption} maxLength={200} onChange={(e) => setForm({ ...settings, caption: e.target.value })} />
             </Field>
@@ -246,6 +272,8 @@ export default function SettingsBackup() {
                 <Badge tone={service.data.state.last_status === "ok" ? "ok" : "warn"}>
                   {service.data.state.delivered ? "delivered" : service.data.state.last_status}
                 </Badge>
+                {service.data.state.delivered && service.data.state.delivery_mode && service.data.state.delivery_mode !== "full"
+                  && ` (${service.data.state.delivery_mode}, ${service.data.state.delivered_parts ?? 0} file(s))`}
                 {service.data.state.last_error && ` — ${service.data.state.last_error}`}
               </p>
             )}
@@ -297,9 +325,14 @@ export default function SettingsBackup() {
           <input
             ref={fileInput}
             type="file"
-            accept=".tar.gz,.tgz,.tar,.zip,.db,.sqlite,.sqlite3,.sql"
+            multiple
+            accept=".tar.gz,.tgz,.tar,.zip,.db,.sqlite,.sqlite3,.sql,.part-*,*.part-000,*.parts.json"
             className="hidden"
-            onChange={(e) => { const file = e.target.files?.[0]; if (file) upload.mutate(file); e.target.value = ""; }}
+            onChange={(e) => {
+              const files = Array.from(e.target.files ?? []);
+              if (files.length) upload.mutate(files);
+              e.target.value = "";
+            }}
           />
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="secondary" onClick={() => fileInput.current?.click()} loading={upload.isPending}>
@@ -308,6 +341,8 @@ export default function SettingsBackup() {
             <p className="text-[11px] text-content-3">
               a Zagros/Marzban archive (.tar.gz or .zip), a bare database (.db/.sqlite),
               or a SQL dump (.sql) — Marzban&apos;s own backup is a .sql inside a .zip.
+              Split Telegram deliveries: select the database bundle and the data bundle
+              (or every .part-000… piece) together — they are verified and joined on inspect.
             </p>
             <Button variant="secondary" onClick={() => inspect.mutate()} disabled={!staged} loading={inspect.isPending}>
               inspect

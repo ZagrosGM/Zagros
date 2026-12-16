@@ -322,6 +322,11 @@ class XRayConfig(dict):
                     settings["mode"] = net_settings.get("mode", "auto")
                     settings["noGRPCHeader"] = net_settings.get("noGRPCHeader", False)
                     settings["keepAlivePeriod"] = net_settings.get("keepAlivePeriod", 0)
+                    # full XHTTP knob matrix as authored in xhttpSettings —
+                    # the share-link builder (app.utils.xhttp_link) needs the
+                    # complete bidirectional field set, not the historical
+                    # five-key projection.
+                    settings['xhttp'] = dict(net_settings)
 
                 elif net == 'kcp':
                     header = net_settings.get('header', {})
@@ -344,6 +349,25 @@ class XRayConfig(dict):
                         settings['host'] = host
                     elif host and isinstance(host, list):
                         settings['host'] = host[0]
+
+            # VLESS-native encryption (vlessenc / ML-KEM-768): the inbound
+            # holds `decryption`; the client-side `encryption` mirror is
+            # stored on the wizard row (xray tolerates-but-ignores it, 3x-ui
+            # strips it before the wire) and the derived value is what every
+            # share link must carry. `flow` here is the inbound-level default
+            # flow; `testseed` rides the vision transport tuning.
+            if inbound['protocol'] == 'vless':
+                in_settings = inbound.get('settings') or {}
+                settings['decryption'] = in_settings.get('decryption', 'none')
+                settings['encryption'] = in_settings.get('encryption', 'none')
+                if in_settings.get('flow'):
+                    settings['flow'] = in_settings.get('flow')
+                if in_settings.get('testseed'):
+                    settings['testseed'] = in_settings.get('testseed')
+                settings['vless_encryption'] = (
+                    settings['encryption'] not in ('', 'none')
+                    or settings['decryption'] not in ('', 'none')
+                )
 
             self.inbounds.append(settings)
             self.inbounds_by_tag[inbound['tag']] = settings
@@ -444,8 +468,13 @@ class XRayConfig(dict):
                             **settings
                         }
 
-                        # XTLS currently only supports transmission methods of TCP and mKCP
-                        if client.get('flow') and (
+                        # XTLS Vision requires raw TCP/mKCP + TLS/REALITY, OR
+                        # the VLESS-native encryption layer (vlessenc) on any
+                        # transport but xdrive (runtime: the flow branch
+                        # accepts a connection wrapped in CommonConn — the
+                        # encryption handshake — on every transport).
+                        enc_on = str(inbound.get('decryption') or 'none') not in ('', 'none')
+                        if client.get('flow') and not enc_on and (
                                 inbound.get('network', 'tcp') not in ('tcp', 'raw', 'kcp')
                                 or
                                 (

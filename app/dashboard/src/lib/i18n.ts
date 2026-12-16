@@ -983,6 +983,10 @@ const en = {
   "template.docs": "documentation",
   "template.validationFailed": "template rejected: {error}",
   "template.delete": "delete",
+  "vless.keyType": "VLESS encryption key type",
+  "vless.generateHint": "generate a VLESS decryption/encryption key pair",
+  "vless.generating": "generating…",
+  "vless.generate": "generate keys",
 } as const;
 
 export type Key = keyof typeof en;
@@ -1964,6 +1968,10 @@ const fa: Record<Key, string> = {
   "template.docs": "مستندات",
   "template.validationFailed": "قالب رد شد: {error}",
   "template.delete": "حذف",
+  "vless.keyType": "نوع کلید رمزنگاری VLESS",
+  "vless.generateHint": "تولید جفت کلید decryption/encryption برای VLESS",
+  "vless.generating": "در حال تولید…",
+  "vless.generate": "تولید کلیدها",
 };
 
 export type TParams = Record<string, string | number>;

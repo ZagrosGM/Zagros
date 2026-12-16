@@ -51,6 +51,41 @@ def _alter_inbound_user(api: XRayAPI, inbound_tag: str, account: Account):
         pass
 
 
+def _flow_allowed_for(account: Account, inbound: dict) -> bool:
+    """XTLS Vision flow policy, mirroring the xray binary's runtime rules.
+
+    * Vision runs over raw TCP/mKCP + TLS/REALITY only (XTLS: "XTLS only
+      supports TLS and REALITY directly for now"), OR
+      when the VLESS-native encryption layer is enabled (`decryption` on the
+      inbound is something other than ``none``) on any transport but xdrive
+      — the encryption handshake wraps the connection in CommonConn, which
+      the runtime accepts on any transport.
+    * Trojan flow is a REMOVED feature in xray 26.x — the binary rejects a
+      trojan user with `flow` ("Flow for Trojan"), so it is always stripped.
+    """
+    protocol = getattr(account, "protocol", None)
+    # Account models don't carry `protocol`; the inbound's protocol is the
+    # authoritative gate (and the binary only defines flow for VLESS).
+    if str(inbound.get("protocol") or "") == "trojan":
+        return False
+    if not getattr(account, "flow", None):
+        return False
+    network = inbound.get("network", "tcp")
+    if network == "xdrive":
+        return False
+    tls_level = inbound.get("tls")
+    if (network in ("tcp", "kcp", "raw") and tls_level in ("tls", "reality")
+            and inbound.get("header_type") != "http"):
+        return True
+    return str(inbound.get("decryption") or "none") not in ("", "none")
+
+
+def _sanitize_account_flow(account: Account, inbound: dict) -> None:
+    """Strip the account's flow when the inbound cannot carry it."""
+    if getattr(account, "flow", None) and not _flow_allowed_for(account, inbound):
+        account.flow = XTLSFlows.NONE
+
+
 def add_user(dbuser: "DBUser"):
     user = UserResponse.model_validate(dbuser)
     email = f"{dbuser.id}.{dbuser.username}"
@@ -65,19 +100,7 @@ def add_user(dbuser: "DBUser"):
                 pass
             account = proxy_type.account_model(email=email, **proxy_settings)
 
-            # XTLS currently only supports transmission methods of TCP and mKCP
-            if getattr(account, 'flow', None) and (
-                inbound.get('network', 'tcp') not in ('tcp', 'kcp')
-                or
-                (
-                    inbound.get('network', 'tcp') in ('tcp', 'kcp')
-                    and
-                    inbound.get('tls') not in ('tls', 'reality')
-                )
-                or
-                inbound.get('header_type') == 'http'
-            ):
-                account.flow = XTLSFlows.NONE
+            _sanitize_account_flow(account, inbound)
 
             _add_user_to_inbound(xray.api, inbound_tag, account)  # main core
 
@@ -105,19 +128,7 @@ def update_user(dbuser: "DBUser"):
                 pass
             account = proxy_type.account_model(email=email, **proxy_settings)
 
-            # XTLS currently only supports transmission methods of TCP and mKCP
-            if getattr(account, 'flow', None) and (
-                inbound.get('network', 'tcp') not in ('tcp', 'kcp')
-                or
-                (
-                    inbound.get('network', 'tcp') in ('tcp', 'kcp')
-                    and
-                    inbound.get('tls') not in ('tls', 'reality')
-                )
-                or
-                inbound.get('header_type') == 'http'
-            ):
-                account.flow = XTLSFlows.NONE
+            _sanitize_account_flow(account, inbound)
 
             _alter_inbound_user(xray.api, inbound_tag, account)  # main core
 

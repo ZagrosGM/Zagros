@@ -246,6 +246,20 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
     staleTime: 60000,
   });
   const [certRef, setCertRef] = useState("");
+  // VLESS-native encryption (vlessenc) key material: the generate button
+  // mints a server PRIVATE decryption string plus the derived client
+  // PUBLIC encryption mirror in one round (same pair the xray `vlessenc`
+  // CLI prints) — the inbound row stores both, links read encryption.
+  const [vlessKind, setVlessKind] = useState<"x25519" | "mlkem768">("x25519");
+  const vlessGen = useMutation({
+    mutationFn: () => api.post<{ decryption: string; encryption: string }>(
+      "/zagros/utils/vlessenc", { kind: vlessKind, mode: "native" }),
+    onSuccess: (pair) => {
+      setFields((cur) => ({ ...cur, decryption: pair.decryption, encryption: pair.encryption }));
+      toast.ok("VLESS keys generated");
+    },
+    onError: (e) => toast.error(e instanceof ApiError ? e.message : t("common.error")),
+  });
 
   //: host-aware random port suggestion — re-keyed per
   // protocol (fresh suggestion per selection) and per dialog lifetime
@@ -725,6 +739,28 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
                           </button>
                         );
                       })}
+                    </div>
+                  ) : f.key === "decryption" ? (
+                    <div className="flex min-w-0 flex-wrap items-center gap-2" data-vlessenc-generator="decryption">
+                      <Input type="text" autoComplete="off"
+                        placeholder={f.placeholder}
+                        value={(fields[f.key] as string) ?? String(f.default ?? "")}
+                        onChange={(e) => setFields({ ...fields, [f.key]: e.target.value })}
+                        onBlur={mark} dir="ltr" invalid={showErr}
+                        className="min-w-0 flex-1 font-mono text-[11px]" />
+                      <Select className="w-auto"
+                        aria-label={t("vless.keyType")}
+                        value={vlessKind}
+                        onChange={(e) => setVlessKind(e.target.value as "x25519" | "mlkem768")}>
+                        <option value="x25519">x25519</option>
+                        <option value="mlkem768">ML-KEM-768</option>
+                      </Select>
+                      <Button type="button" variant="secondary" size="sm"
+                        disabled={vlessGen.isPending}
+                        title={t("vless.generateHint")}
+                        onClick={() => vlessGen.mutate()}>
+                        {vlessGen.isPending ? t("vless.generating") : t("vless.generate")}
+                      </Button>
                     </div>
                   ) : f.key === "ipsec_psk" ? (
                     <div className="flex min-w-0 items-center gap-2" data-generated-secret="ipsec_psk">

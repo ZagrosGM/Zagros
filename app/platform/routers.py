@@ -1014,6 +1014,28 @@ async def core_suggest_port(core_id: str, runtime=Depends(get_runtime)):
     return {"port": suggest_port(excluded)}
 
 
+@zagros_admin_router.post("/utils/vlessenc")
+async def utils_vlessenc_generate(body: dict | None = None):
+    """Mint a VLESS-native encryption (vlessenc) keypair for the wizard.
+
+    Mirrors 3x-ui's "generate auth" button: the inbound stores the PRIVATE
+    ``decryption`` string, every client receives the derived PUBLIC
+    ``encryption`` string. Pure-Python (x25519 via app.crypto, ML-KEM-768
+    via cryptography) — the panel never shells out to the xray binary.
+    """
+    from app.studio import vlessenc
+
+    payload = body or {}
+    kind = str(payload.get("kind") or "x25519").strip().lower()
+    mode = payload.get("mode") or "native"
+    seconds = payload.get("seconds")
+    try:
+        pair = vlessenc.generate_pair(kind, mode=str(mode), seconds=seconds)
+    except vlessenc.VlessEncryptionError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return pair
+
+
 class StudioPatchBody(BaseModel):
     operations: list[PatchOperation]
 

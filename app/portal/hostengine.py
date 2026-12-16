@@ -67,8 +67,8 @@ _TLS_CAPABLE = {"vless", "trojan", "vmess", "hysteria2", "tuic", "anytls", "naiv
 _REALITY_CAPABLE = {"vless"}
 # transports that carry an HTTP request (path + Host header) — plus the
 # RAW/TCP HTTP-header camouflage, see :func:`_carries_http_request`
-_PATH_TRANSPORTS = {"ws", "http", "httpupgrade", "splithttp"}
-_HOST_TRANSPORTS = {"ws", "http", "httpupgrade", "splithttp"}
+_PATH_TRANSPORTS = {"ws", "http", "httpupgrade", "splithttp", "xhttp"}
+_HOST_TRANSPORTS = {"ws", "http", "httpupgrade", "splithttp", "xhttp"}
 
 
 def _carries_http_request(s: Mapping[str, Any]) -> bool:
@@ -341,6 +341,14 @@ def _emit_transport_params(s: dict[str, Any], params: dict[str, Any]) -> None:
         params["serviceName"] = s["serviceName"]
     if net == "tcp" and s.get("headerType") not in (None, "none"):
         params["headerType"] = s["headerType"]
+    if net in ("splithttp", "xhttp"):
+        # XHTTP extras ride through untouched: the parsed link's `mode`,
+        # flat `x_padding_bytes` and JSON `extra` blob must survive a host
+        # override, or every xhttp link the admin rewrites loses its
+        # padding/session settings ("xhttp doesn't connect").
+        for key in ("mode", "x_padding_bytes", "extra", "xmux"):
+            if s.get(key):
+                params[key] = s[key]
 
 
 def _emit_client_hint_params(s: dict[str, Any], params: dict[str, Any], proto: str) -> None:

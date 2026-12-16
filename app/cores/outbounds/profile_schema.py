@@ -20,7 +20,7 @@ from app.cores.outbounds.model import (
 )
 
 _NETWORKS = ["tcp", "kcp", "ws", "http", "grpc", "quic",
-             "httpupgrade", "splithttp"]
+             "httpupgrade", "splithttp", "xhttp"]
 _SECURITIES = ["none", "tls", "reality"]
 
 
@@ -210,6 +210,10 @@ _KIND_SCHEMAS: dict[OutboundKind, dict] = {
         required=("server", "server_port")),
     OutboundKind.VLESS: _proxy_schema(
         id_field="uuid", id_title="UUID",
+        extra={"encryption": _str(
+            "encryption", "VLESS encryption (vlessenc)", group="security",
+            hint="mlkem768x25519plus.… — the CLIENT half of the server's "
+                 "decryption key; blank/none = off")},
         description="VLESS upstream (TLS/REALITY, every transport)"),
     OutboundKind.VMESS: _proxy_schema(
         id_field="uuid", id_title="UUID", flow=False,

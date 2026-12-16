@@ -169,10 +169,104 @@ SINGBOX_TCP_HTTP_FIELDS = [
 SINGBOX_TCP_HTTP_DEFAULTS = {
     f["key"]: f.get("default") for f in SINGBOX_TCP_HTTP_FIELDS if f.get("depends_on")
 }
-XHTTP_FIELDS = [_f("path", "XHTTP path", placeholder="/xh", default="/xh", section="transport"),
-                _f("host", "Host header", placeholder="cdn.example.com", section="transport"),
-                _f("mode", "mode", "select", options=["auto", "packet-up", "stream-up", "stream-one"],
-                   default="auto", section="transport")]
+# XHTTP (SplitHTTP) — the full field set xray-core's SplitHTTPConfig accepts
+# (verified against Xray 26.3.27 + 26.11.9 `run -test`: every key below maps
+# 1:1 into streamSettings.xhttpSettings; visibility follows the upstream
+# panel's XhttpForm so a field is offered only in the mode/placement where
+# xray actually honors it). Ranges are kept as strings ("100-1000") because
+# xray's Int32Range parses either a range string or a plain integer.
+_XHTTP_MODE = {"mode": ["auto", "packet-up"]}
+_XHTTP_STREAM_UP = {"mode": ["stream-up"]}
+_XHTTP_PACKET_UP = {"mode": ["packet-up"]}
+_XHTTP_OBFS = {"xPaddingObfsMode": ["true"]}
+_XHTTP_SESSION_NON_PATH = {"sessionIDPlacement": ["header", "cookie", "query"]}
+_XHTTP_SEQ_NON_PATH = {"seqPlacement": ["header", "cookie", "query"]}
+_XHTTP_UPLINK_NON_BODY = {"uplinkDataPlacement": ["auto", "header", "cookie"]}
+XHTTP_FIELDS = [
+    _f("path", "XHTTP path", placeholder="/xh", default="/xh", section="transport"),
+    _f("host", "Host header", placeholder="cdn.example.com", section="transport"),
+    _f("mode", "mode", "select", options=["auto", "packet-up", "stream-up", "stream-one"],
+       default="auto", section="transport"),
+    _f("headers", "extra headers (one 'Name: value' per line)", "textarea",
+       placeholder="X-Token: abc\nX-Forwarded-For: 1.2.3.4", section="headers",
+       help="client-side HTTP headers for the xhttp requests (the Host field above "
+            "always wins; a Host line here is refused)"),
+    # --- upload shaping (auto / packet-up / stream-up) ---
+    _f("scMaxEachPostBytes", "max upload size per POST (bytes or range)",
+       placeholder="1000000", section="transport", depends_on=_XHTTP_MODE,
+       help="scMaxEachPostBytes — default 1000000"),
+    _f("scMaxBufferedPosts", "max buffered upload posts", "int", placeholder="30",
+       section="transport", depends_on={"mode": ["auto", "packet-up", "stream-up"]},
+       help="scMaxBufferedPosts — upstream default 30"),
+    _f("scMinPostsIntervalMs", "min upload interval (ms or range)",
+       placeholder="e.g. 50-150", section="transport", depends_on=_XHTTP_MODE,
+       help="scMinPostsIntervalMs — upstream default 30"),
+    _f("scStreamUpServerSecs", "stream-up server keep-alive (secs or range)",
+       placeholder="20-80", section="transport", depends_on=_XHTTP_STREAM_UP),
+    _f("serverMaxHeaderBytes", "max header bytes (server)", "int", placeholder="0 (default)",
+       section="transport", help="serverMaxHeaderBytes — must be >= 0"),
+    _f("xPaddingBytes", "padding bytes (range or int)", placeholder="100-1000",
+       default="100-1000", section="transport",
+       help="xPaddingBytes — a zero/negative range is refused by xray"),
+    # --- padding obfuscation ---
+    _f("xPaddingObfsMode", "padding obfuscation mode", "bool", default=False,
+       section="advanced", help="xPaddingObfsMode"),
+    _f("xPaddingKey", "padding key", placeholder="x_padding", section="advanced",
+       depends_on=_XHTTP_OBFS),
+    _f("xPaddingHeader", "padding header", placeholder="X-Padding", section="advanced",
+       depends_on=_XHTTP_OBFS),
+    _f("xPaddingPlacement", "padding placement", "select",
+       options=["", "queryInHeader", "header", "cookie", "query"], default="",
+       section="advanced", depends_on=_XHTTP_OBFS,
+       help="default queryInHeader"),
+    _f("xPaddingMethod", "padding method", "select",
+       options=["", "repeat-x", "tokenish"], default="", section="advanced",
+       depends_on=_XHTTP_OBFS, help="default repeat-x"),
+    # --- session / sequence placement ---
+    _f("sessionIDPlacement", "session ID placement", "select",
+       options=["", "path", "header", "cookie", "query"], default="",
+       section="advanced", help="default path (xray #6258 renamed it from sessionPlacement)"),
+    _f("sessionIDKey", "session ID key", placeholder="x_session", section="advanced",
+       depends_on=_XHTTP_SESSION_NON_PATH, help="default x_session / X-Session"),
+    _f("sessionIDTable", "session ID table", placeholder="Base62", section="advanced",
+       help="predefined name (ALPHABET, Alphabet, BASE36, Base62, HEX, alphabet, "
+            "base36, hex, number) or a literal ASCII charset"),
+    _f("sessionIDLength", "session ID length (range)", placeholder="8-16", section="advanced",
+       help="sessionIDLength — only honored with sessionIDTable (e.g. 8-16)"),
+    _f("seqPlacement", "sequence placement", "select",
+       options=["", "path", "header", "cookie", "query"], default="",
+       section="advanced", help="default path"),
+    _f("seqKey", "sequence key", placeholder="x_seq", section="advanced",
+       depends_on=_XHTTP_SEQ_NON_PATH, help="default x_seq / X-Seq"),
+    _f("uplinkDataPlacement", "uplink data placement", "select",
+       options=["", "auto", "body", "header", "cookie"], default="",
+       section="advanced",
+       help="default auto; header/cookie only in packet-up mode"),
+    _f("uplinkDataKey", "uplink data key", placeholder="x_data", section="advanced",
+       depends_on=_XHTTP_UPLINK_NON_BODY, help="default x_data / X-Data"),
+    _f("uplinkChunkSize", "uplink chunk size (range or int)", placeholder="512-1024",
+       section="advanced", depends_on=_XHTTP_UPLINK_NON_BODY),
+    _f("uplinkHTTPMethod", "uplink HTTP method", "select",
+       options=["", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "GET", "HEAD"],
+       default="", section="advanced",
+       help="default POST; GET/HEAD only in packet-up mode"),
+    _f("noSSEHeader", "no SSE header", "bool", default=False, section="advanced"),
+    _f("noGRPCHeader", "no gRPC header", "bool", default=False, section="advanced",
+       depends_on={"mode": ["auto", "stream-up", "stream-one"]}),
+    # --- XMUX connection multiplexing ---
+    _f("xmux_maxConcurrency", "XMUX max concurrency (range)", placeholder="16-32",
+       section="advanced", help="xmux.maxConcurrency — conflicts with maxConnections"),
+    _f("xmux_maxConnections", "XMUX max connections (range)", placeholder="0",
+       section="advanced", help="xmux.maxConnections — conflicts with maxConcurrency"),
+    _f("xmux_cMaxReuseTimes", "XMUX max reuse times (range)", placeholder="0",
+       section="advanced"),
+    _f("xmux_hMaxRequestTimes", "XMUX max request times (range)", placeholder="600-900",
+       section="advanced"),
+    _f("xmux_hMaxReusableSecs", "XMUX max reusable secs (range)", placeholder="1800-3000",
+       section="advanced"),
+    _f("xmux_hKeepAlivePeriod", "XMUX keep-alive period (secs)", "int", placeholder="0",
+       section="advanced"),
+]
 H2_FIELDS = [_f("path", "HTTP/2 path", placeholder="/h2", default="/h2", section="transport"),
              _f("host", "HTTP/2 host", placeholder="cdn.example.com", section="transport")]
 MKCP_FIELDS = [_f("mtu", "MTU", "int", default=1350, placeholder="1350", section="transport"),
@@ -209,6 +303,62 @@ REALITY_FIELDS = [
 FLOW_FIELD = _f("flow", "flow", "select",
                 options=["xtls-rprx-vision"], required=False, section="advanced",
                 help="recommended for VLESS + TCP + TLS/REALITY")
+
+# VLESS-native encryption (xray `vlessenc` / ML-KEM-768) — the inbound holds a
+# PRIVATE "decryption" key, every client receives the matching PUBLIC
+# "encryption" string (derived, never typed twice). Values are validated by
+# app.studio.vlessenc against the real binary's grammar (verified on xray
+# 26.11.9/26.3.27):
+#   decryption: mlkem768x25519plus.<native|xorpub|random>.<600s|A-Bs>.<key>
+#   encryption: mlkem768x25519plus.<native|xorpub|random>.0rtt.<pubkey>
+# "none" (the default) means encryption is off. The inbound's settings may
+# carry the client "encryption" mirror too (3x-ui stores it there and strips
+# it before handing the config to xray — the binary refuses a per-client
+# "encryption" inside an inbound: `"encryption" should not be in inbound
+# settings`).
+VLESS_DECRYPTION_FIELD = _f(
+    "decryption", "VLESS decryption (server key)", section="advanced",
+    default="none", placeholder="none — or mlkem768x25519plus.native.600s.<key>",
+    help="VLESS-native encryption, server side: 'none' disables it. Use the "
+         "generate button (x25519 / mlkem768): the matching client 'encryption' "
+         "key is derived automatically.")
+VLESS_ENCRYPTION_FIELD = _f(
+    "encryption", "VLESS client encryption (derived mirror)", section="advanced",
+    placeholder="mlkem768x25519plus.native.0rtt.<pubkey>",
+    help="what clients put in their 'encryption' field — derived from the "
+         "decryption key; blank / none = disabled")
+TESTSEED_FIELD = _f(
+    "testseed", "vision testseed (4 positive ints, comma separated)", section="advanced",
+    placeholder="900,500,900,256",
+    help="only for clients using the xtls-rprx-vision flow over TCP + "
+         "TLS/REALITY; xray's built-in default is 900,500,900,256")
+VLESS_ENCRYPTION_FIELDS = [VLESS_DECRYPTION_FIELD, VLESS_ENCRYPTION_FIELD]
+
+
+def _xray_vless_transports() -> list[Transport]:
+    """The xray VLESS matrix = the shared matrix + the VLESS-only fields.
+
+    * every cell gains decryption/encryption (VLESS-native encryption works
+      on any transport; 3x-ui's rule only excludes xdrive, which xray has
+      no codec for anyway);
+    * every cell gains the inbound-level `flow` (REALITY already carried it);
+    * `testseed` only exists on TCP + TLS/REALITY (3x-ui renders it exactly
+      there — the wizard CANNOT express "transport=+AND+security" through
+      depends_on, so the cell matrix itself is the gate)."""
+    transports = _xray_transports(reality=True)
+    for t in transports:
+        for s in t["securities"]:
+            keys = {f["key"] for f in s["fields"]}
+            extra: list[Field] = [
+                f for f in VLESS_ENCRYPTION_FIELDS if f["key"] not in keys
+            ]
+            if "flow" not in keys:
+                extra.append(FLOW_FIELD)
+            if t["id"] == "tcp" and s["id"] in ("tls", "reality"):
+                extra.append(TESTSEED_FIELD)
+            if extra:
+                s["fields"] = [*s["fields"], *extra]
+    return transports
 
 
 def _ss_field(*, allow_2022: bool) -> Field:
@@ -316,7 +466,7 @@ def _singbox_proxy_transports(*, reality: bool, none_too: bool = True) -> list[T
 
 def _xray_blueprint() -> list[Protocol]:
     return [
-        _proto("vless", "VLESS", 443, _xray_transports(reality=True)),
+        _proto("vless", "VLESS", 443, _xray_vless_transports()),
         _proto("vmess", "VMess", 8443, _xray_transports(reality=False)),
         _proto("trojan", "Trojan", 8443,
                [t for t in _xray_transports(reality=True, tls_only=True)]),

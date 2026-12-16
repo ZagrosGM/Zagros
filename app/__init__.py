@@ -10,7 +10,7 @@ import asyncio
 import logging
 import time
 
-__version__ = "1.1.4"
+__version__ = "1.1.5"
 
 
 _building = False

@@ -2,7 +2,7 @@
   "schema": 2,
   "distribution": "Debian 13 (trixie)",
   "repository": "https://deb.debian.org/debian trixie/main and https://deb.debian.org/debian-security trixie-security/main",
-  "captured_at": "2026-10-24T00:00:00Z",
+  "captured_at": "2026-12-16T00:00:00Z",
   "arches": {
     "amd64": {
       "packages": [
@@ -44,28 +44,28 @@
         },
         {
           "package": "strongswan-charon",
-          "version": "6.0.1-6+deb13u7",
-          "filename": "strongswan-charon_6.0.1-6+deb13u7_amd64.deb",
-          "url": "https://deb.debian.org/debian-security/pool/updates/main/s/strongswan/strongswan-charon_6.0.1-6+deb13u7_amd64.deb",
-          "sha256": "732e382c607023e782fe985298dc2b676619566b5c05c51cfc1a4fccaeab2c46",
+          "version": "6.0.1-6+deb13u9",
+          "filename": "strongswan-charon_6.0.1-6+deb13u9_amd64.deb",
+          "url": "https://deb.debian.org/debian-security/pool/updates/main/s/strongswan/strongswan-charon_6.0.1-6+deb13u9_amd64.deb",
+          "sha256": "e12a25f2f8679a5c6e05c558977704be495d5241b1b21c60916b88d452b5e0ab",
           "upstream": "https://www.strongswan.org/",
           "license": "GPL-2+ with OpenSSL exception plus documented component licenses"
         },
         {
           "package": "strongswan-swanctl",
-          "version": "6.0.1-6+deb13u7",
-          "filename": "strongswan-swanctl_6.0.1-6+deb13u7_amd64.deb",
-          "url": "https://deb.debian.org/debian-security/pool/updates/main/s/strongswan/strongswan-swanctl_6.0.1-6+deb13u7_amd64.deb",
-          "sha256": "2d3c77dfe953d20a53b731afce72093cb8b1ffa28af9a6b953711d8d396f91f3",
+          "version": "6.0.1-6+deb13u9",
+          "filename": "strongswan-swanctl_6.0.1-6+deb13u9_amd64.deb",
+          "url": "https://deb.debian.org/debian-security/pool/updates/main/s/strongswan/strongswan-swanctl_6.0.1-6+deb13u9_amd64.deb",
+          "sha256": "bea11eb8e946900070865bc04bb7301f8eb27394522bdb98ac8a7391b4bd5cea",
           "upstream": "https://www.strongswan.org/",
           "license": "GPL-2+ with OpenSSL exception plus documented component licenses"
         },
         {
           "package": "libstrongswan-standard-plugins",
-          "version": "6.0.1-6+deb13u7",
-          "filename": "libstrongswan-standard-plugins_6.0.1-6+deb13u7_amd64.deb",
-          "url": "https://deb.debian.org/debian-security/pool/updates/main/s/strongswan/libstrongswan-standard-plugins_6.0.1-6+deb13u7_amd64.deb",
-          "sha256": "3e7734276e9f548be33f7a651312964c2668f9b38bfee993fa0f7f3205123e05",
+          "version": "6.0.1-6+deb13u9",
+          "filename": "libstrongswan-standard-plugins_6.0.1-6+deb13u9_amd64.deb",
+          "url": "https://deb.debian.org/debian-security/pool/updates/main/s/strongswan/libstrongswan-standard-plugins_6.0.1-6+deb13u9_amd64.deb",
+          "sha256": "5543f90e912a02c9cb630b46c7201a53a41a8aae3bcab9ca5a662b69062f396f",
           "upstream": "https://www.strongswan.org/",
           "license": "GPL-2+ with OpenSSL exception plus documented component licenses"
         }
@@ -111,28 +111,28 @@
         },
         {
           "package": "strongswan-charon",
-          "version": "6.0.1-6+deb13u7",
-          "filename": "strongswan-charon_6.0.1-6+deb13u7_arm64.deb",
-          "url": "https://deb.debian.org/debian-security/pool/updates/main/s/strongswan/strongswan-charon_6.0.1-6+deb13u7_arm64.deb",
-          "sha256": "fda953f6e8ef5e3639126e4959d9533f2f18513bad06462ca4d0066e2180ee4b",
+          "version": "6.0.1-6+deb13u9",
+          "filename": "strongswan-charon_6.0.1-6+deb13u9_arm64.deb",
+          "url": "https://deb.debian.org/debian-security/pool/updates/main/s/strongswan/strongswan-charon_6.0.1-6+deb13u9_arm64.deb",
+          "sha256": "5537d64b9de8fc666d42672168e956035cc23c88d48f38c3ef470c72c0b292e7",
           "upstream": "https://www.strongswan.org/",
           "license": "GPL-2+ with OpenSSL exception plus documented component licenses"
         },
         {
           "package": "strongswan-swanctl",
-          "version": "6.0.1-6+deb13u7",
-          "filename": "strongswan-swanctl_6.0.1-6+deb13u7_arm64.deb",
-          "url": "https://deb.debian.org/debian-security/pool/updates/main/s/strongswan/strongswan-swanctl_6.0.1-6+deb13u7_arm64.deb",
-          "sha256": "6fab3e7f5ad2277bb6516a70d99f757f8453f3025671e24f30011c5affd7b241",
+          "version": "6.0.1-6+deb13u9",
+          "filename": "strongswan-swanctl_6.0.1-6+deb13u9_arm64.deb",
+          "url": "https://deb.debian.org/debian-security/pool/updates/main/s/strongswan/strongswan-swanctl_6.0.1-6+deb13u9_arm64.deb",
+          "sha256": "b4c4e0ce4c8a1b03f72b6fc4460fe8cdb8849751536f3eea753179cd9f88e5c8",
           "upstream": "https://www.strongswan.org/",
           "license": "GPL-2+ with OpenSSL exception plus documented component licenses"
         },
         {
           "package": "libstrongswan-standard-plugins",
-          "version": "6.0.1-6+deb13u7",
-          "filename": "libstrongswan-standard-plugins_6.0.1-6+deb13u7_arm64.deb",
-          "url": "https://deb.debian.org/debian-security/pool/updates/main/s/strongswan/libstrongswan-standard-plugins_6.0.1-6+deb13u7_arm64.deb",
-          "sha256": "6c042cfb63ee9796cee29880a87270d730904c2f63d26b93c8bea94eddbe6b16",
+          "version": "6.0.1-6+deb13u9",
+          "filename": "libstrongswan-standard-plugins_6.0.1-6+deb13u9_arm64.deb",
+          "url": "https://deb.debian.org/debian-security/pool/updates/main/s/strongswan/libstrongswan-standard-plugins_6.0.1-6+deb13u9_arm64.deb",
+          "sha256": "303d7260ede1ddd0c6d4492f15361be4a891caed06393e1a5820302daf956b30",
           "upstream": "https://www.strongswan.org/",
           "license": "GPL-2+ with OpenSSL exception plus documented component licenses"
         }

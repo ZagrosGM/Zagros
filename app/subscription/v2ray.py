@@ -353,6 +353,12 @@ class V2rayShareLink(str):
         elif net == 'kcp':
             payload['seed'] = path
             payload["host"] = host
+            # tuned mKCP parameters travel in the link (mtu/tti/…); a client
+            # that keeps xray's defaults fragments differently from the server
+            for key in ('mtu', 'tti', 'congestion', 'uplinkCapacity',
+                        'downlinkCapacity', 'readBufferSize', 'writeBufferSize'):
+                if inbound.get(key) not in (None, ''):
+                    payload[key] = inbound[key]
 
         elif net == "ws":
             payload["path"] = path
@@ -461,6 +467,12 @@ class V2rayShareLink(str):
         elif net == 'kcp':
             payload['seed'] = path
             payload["host"] = host
+            # tuned mKCP parameters travel in the link (mtu/tti/…); a client
+            # that keeps xray's defaults fragments differently from the server
+            for key in ('mtu', 'tti', 'congestion', 'uplinkCapacity',
+                        'downlinkCapacity', 'readBufferSize', 'writeBufferSize'):
+                if inbound.get(key) not in (None, ''):
+                    payload[key] = inbound[key]
 
         elif net == "ws":
             payload["path"] = path

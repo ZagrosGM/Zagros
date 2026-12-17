@@ -334,6 +334,14 @@ class XRayConfig(dict):
                     settings['header_type'] = header.get('type', '')
                     settings['host'] = header.get('domain', '')
                     settings['path'] = net_settings.get('seed', '')
+                    # mKCP tuning authored in the wizard: the share link must
+                    # carry the same MTU/TTI the server listens with, otherwise
+                    # a client keeps xray's defaults and fragments differently
+                    for key in ('mtu', 'tti', 'congestion', 'uplinkCapacity',
+                                'downlinkCapacity', 'readBufferSize',
+                                'writeBufferSize'):
+                        if net_settings.get(key) not in (None, ''):
+                            settings[key] = net_settings[key]
 
                 elif net in ("http", "h2", "h3"):
                     net_settings = stream.get("httpSettings", {})

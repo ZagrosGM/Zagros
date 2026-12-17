@@ -479,7 +479,14 @@ def _cell(core, proto, transport_id):
     return next(x for x in p["transports"] if x["id"] == transport_id)
 
 
-def test_blueprint_vless_cells_carry_encryption_and_flow_everywhere():
+def test_blueprint_vless_cells_carry_encryption_everywhere_and_flow_on_raw():
+    """VLESS-native encryption exists on every transport; ``flow`` does not.
+
+    xtls-rprx-vision is a RAW/TCP flow that needs a TLS/REALITY layer. The old
+    blueprint attached it to every cell (ws/grpc/xhttp/mkcp and even
+    security=none too), so a wizard-authored VLESS+ws inbound produced links
+    asking the client for a flow its transport cannot carry.
+    """
     from app.studio.wizard import blueprint_for
 
     bp = blueprint_for("xray")
@@ -487,12 +494,11 @@ def test_blueprint_vless_cells_carry_encryption_and_flow_everywhere():
     for tr in vless["transports"]:
         for sec in tr["securities"]:
             keys = {f["key"] for f in sec["fields"]}
-            assert {"decryption", "encryption", "flow"} <= keys, (
-                tr["id"], sec["id"])
-            # testseed ONLY on tcp + tls/reality
-            has_seed = "testseed" in keys
-            expected = tr["id"] == "tcp" and sec["id"] in ("tls", "reality")
-            assert has_seed == expected, (tr["id"], sec["id"])
+            assert {"decryption", "encryption"} <= keys, (tr["id"], sec["id"])
+            flow_ok = tr["id"] == "tcp" and sec["id"] in ("tls", "reality")
+            assert ("flow" in keys) == flow_ok, (tr["id"], sec["id"])
+            # testseed rides the same rule (it is vision's own knob)
+            assert ("testseed" in keys) == flow_ok, (tr["id"], sec["id"])
 
 
 def test_blueprint_vless_encryption_fields_are_advanced_with_none_default():

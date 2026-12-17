@@ -276,7 +276,31 @@ class XrayDriver(BaseCoreDriver):
         "uplinkHTTPMethod", "noSSEHeader", "noGRPCHeader",
         "xmux_maxConcurrency", "xmux_maxConnections", "xmux_cMaxReuseTimes",
         "xmux_hMaxRequestTimes", "xmux_hMaxReusableSecs", "xmux_hKeepAlivePeriod",
+        # server-side depth (report: "the wizard has no advanced stream settings"):
+        # every key below lands in the native streamSettings / sniffing /
+        # allocate block and was verified with `xray run -test` on 26.11.9.
+        "udp_relay",
+        "heartbeatPeriod",
+        "idle_timeout", "health_check_timeout", "permit_without_stream",
+        "initial_windows_size",
+        "uplinkCapacity", "downlinkCapacity", "readBufferSize", "writeBufferSize",
+        "cwndMultiplier", "maxSendingWindow",
+        "accept_proxy_protocol",
+        "sockopt_mark", "sockopt_tcp_fast_open", "sockopt_tcp_fast_open_queue",
+        "sockopt_tcp_no_delay", "sockopt_tcp_mptcp", "sockopt_tcp_keep_alive_idle",
+        "sockopt_tcp_keep_alive_interval", "sockopt_tcp_user_timeout",
+        "sockopt_tcp_congestion", "sockopt_tcp_window_clamp", "sockopt_tcp_max_seg",
+        "sockopt_penetrate", "sockopt_v6only", "sockopt_domain_strategy",
+        "sockopt_tproxy", "sockopt_interface", "sockopt_bind_address",
+        "sockopt_trusted_xff", "sockopt_custom",
+        "sniffing_enabled", "dest_override", "sniffing_route_only",
+        "sniffing_metadata_only", "sniffing_domains_excluded",
+        "allocate_strategy", "allocate_refresh", "allocate_concurrency",
     }
+
+    #: transports where xray actually reads ``sockopt.trustedXForwardedFor``
+    _TRUSTED_XFF_TRANSPORTS = {"ws", "httpupgrade", "xhttp"}
+    _TRANSPORT_LIKE_NETWORKS = {"tcp", "raw"}
 
     async def apply_studio_document(self, document: dict[str, Any]) -> None:
         """Adopt the studio document as THE running xray configuration."""
@@ -372,12 +396,11 @@ class XrayDriver(BaseCoreDriver):
             "protocol": proto,
             "settings": self._studio_protocol_settings(proto, raw),
             "streamSettings": self._studio_stream_settings(tag, raw),
-            "sniffing": {
-                "enabled": True,
-                "destOverride": ["http", "tls", "quic"],
-                "routeOnly": True,
-            },
+            "sniffing": self._studio_sniffing(tag, raw),
         }
+        allocate = self._studio_allocate(tag, raw)
+        if allocate:
+            inbound["allocate"] = allocate
         return inbound
 
     @staticmethod
@@ -482,6 +505,8 @@ class XrayDriver(BaseCoreDriver):
                 if testseed:
                     settings["testseed"] = testseed
             return settings
+        udp_relay = (True if raw.get("udp_relay") in (None, "")
+                     else cls._studio_bool(raw["udp_relay"]))
         if proto == "shadowsocks":
             method = str(raw.get("method") or "")
             if method.startswith("2022-"):
@@ -501,10 +526,10 @@ class XrayDriver(BaseCoreDriver):
                 )
             # per-user method+password live on each client entry; the panel
             # attaches users at restart/include_db_users time
-            return {"clients": [], "network": "tcp,udp"}
+            return {"clients": [], "network": "tcp,udp" if udp_relay else "tcp"}
         if proto == "socks":
             auth = str(raw.get("auth") or "noauth")
-            settings = {"udp": True, "auth": auth}
+            settings = {"udp": udp_relay, "auth": auth}
             if auth == "password":
                 user, password = raw.get("username"), raw.get("password")
                 if not user or not password:
@@ -533,7 +558,8 @@ class XrayDriver(BaseCoreDriver):
             raise CoreError("dokodemo-door target port must be numeric.") from exc
         if not 1 <= target_port <= 65535:
             raise CoreError("dokodemo-door needs a target port between 1 and 65535.")
-        return {"address": address, "port": target_port, "network": "tcp,udp"}
+        return {"address": address, "port": target_port,
+                "network": "tcp,udp" if udp_relay else "tcp"}
 
     def _studio_stream_settings(self, tag: str, raw: dict[str, Any]) -> dict[str, Any]:
         net = str(raw.get("transport") or "tcp").lower()
@@ -552,6 +578,11 @@ class XrayDriver(BaseCoreDriver):
                 headers["Host"] = str(host)
             if headers:
                 settings["headers"] = headers
+            heartbeat = self._studio_int(tag, raw, "heartbeatPeriod", minimum=0)
+            if heartbeat:
+                # a REAL server keep-alive (xray pings every N seconds) and the
+                # same value is projected into the share links
+                settings["heartbeatPeriod"] = heartbeat
             stream["wsSettings"] = settings
         elif net == "httpupgrade":
             settings = {"path": path or "/"}
@@ -567,6 +598,17 @@ class XrayDriver(BaseCoreDriver):
                 settings["authority"] = str(raw["authority"])
             if raw.get("multi_mode"):
                 settings["multiMode"] = True
+            idle = self._studio_int(tag, raw, "idle_timeout", minimum=0)
+            if idle:
+                settings["idle_timeout"] = idle
+            health = self._studio_int(tag, raw, "health_check_timeout", minimum=0)
+            if health:
+                settings["health_check_timeout"] = health
+            if self._studio_bool(raw.get("permit_without_stream")):
+                settings["permit_without_stream"] = True
+            window = self._studio_int(tag, raw, "initial_windows_size", minimum=0)
+            if window:
+                settings["initial_windows_size"] = window
             stream["grpcSettings"] = settings
         elif net == "xhttp":
             stream["xhttpSettings"] = self._studio_xhttp_settings(tag, raw)
@@ -576,12 +618,15 @@ class XrayDriver(BaseCoreDriver):
             # the pure UDP transport with tuning fields.
             stream["network"] = "mkcp"
             settings = {}
-            if raw.get("mtu"):
-                settings["mtu"] = int(raw["mtu"])
-            if raw.get("tti"):
-                settings["tti"] = int(raw["tti"])
+            for key, minimum in (("mtu", 576), ("tti", 10),
+                                 ("uplinkCapacity", 0), ("downlinkCapacity", 0),
+                                 ("readBufferSize", 0), ("writeBufferSize", 0),
+                                 ("cwndMultiplier", 0), ("maxSendingWindow", 0)):
+                value = self._studio_int(tag, raw, key, minimum=minimum)
+                if value is not None:
+                    settings[key] = value
             if raw.get("congestion") is not None:
-                settings["congestion"] = bool(raw["congestion"])
+                settings["congestion"] = self._studio_bool(raw["congestion"])
             stream["kcpSettings"] = settings
         elif net == "tcp":
             camouflage = self._studio_tcp_settings(tag, raw)
@@ -592,8 +637,215 @@ class XrayDriver(BaseCoreDriver):
                 f"xray cannot serve transport '{net}' — supported: tcp, ws, "
                 "httpupgrade, grpc, xhttp, mkcp."
             )
+        sockopt = self._studio_sockopt(tag, raw, net)
+        if sockopt:
+            stream["sockopt"] = sockopt
         stream.update(self._studio_security(tag, raw))
         return stream
+
+    # ------------------------------------------------------------------ #
+    # server-side depth helpers (sockopt / sniffing / allocate)
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _studio_bool(value: Any) -> bool:
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on")
+        return bool(value)
+
+    @staticmethod
+    def _studio_int(tag: str, raw: dict[str, Any], key: str, *,
+                    minimum: int | None = None,
+                    allow_hex: bool = False) -> int | None:
+        """Strict integer field read; ``None`` when the operator left it blank.
+
+        A blank placeholder in the wizard must not become ``0`` (0 is a real
+        xray value for several of these knobs), and a typo must fail here with
+        the field name instead of surfacing as an opaque core restart.
+        """
+        value = raw.get(key)
+        if value in (None, ""):
+            return None
+        if isinstance(value, bool):
+            raise CoreError(f"inbound '{tag}': {key} must be an integer, got {value!r}.")
+        text = str(value).strip()
+        try:
+            # fwmark is conventionally written in hex (0x255); everything else
+            # is decimal only so a stray "0x" cannot hide a typo.
+            number = int(text, 0) if allow_hex and text.lower().startswith("0x") else int(text)
+        except (TypeError, ValueError) as exc:
+            raise CoreError(
+                f"inbound '{tag}': {key} must be an integer, got {value!r}.") from exc
+        if minimum is not None and number < minimum:
+            raise CoreError(
+                f"inbound '{tag}': {key} must be >= {minimum}, got {number}.")
+        return number
+
+    _SOCKOPT_STRATEGIES = {"AsIs", "UseIP", "UseIPv4", "UseIPv6", "UseIPv4v6"}
+    _SOCKOPT_TPROXY = {"off", "redirect", "tproxy"}
+
+    def _studio_sockopt(self, tag: str, raw: dict[str, Any],
+                        net: str) -> dict[str, Any]:
+        """Wizard sockopt fields → ``streamSettings.sockopt``.
+
+        Every key produced here was verified with ``xray run -test`` against
+        Xray 26.11.9. Two honesty rules:
+
+        * ``trustedXForwardedFor`` is only read by the ws/httpupgrade/xhttp
+          transports — asking for it on anything else used to be accepted and
+          silently ignored, which is exactly the "looks configured, does
+          nothing" failure the operator reported. It now fails with the reason.
+        * ``customSockopt`` entries are emitted in xray's real shape
+          (``{"type":"int","system":"linux","level":"6","opt":"19","value":"1"}``
+          — all three numerics are STRINGS; a JSON number is refused by the
+          binary: "cannot unmarshal number into ... .opt of type string").
+        """
+        sockopt: dict[str, Any] = {}
+        for key, target, minimum in (
+            ("sockopt_mark", "mark", 0),
+            ("sockopt_tcp_fast_open_queue", "tcpFastOpenQueue", 0),
+            ("sockopt_tcp_keep_alive_idle", "tcpKeepAliveIdle", 0),
+            ("sockopt_tcp_keep_alive_interval", "tcpKeepAliveInterval", 0),
+            ("sockopt_tcp_user_timeout", "tcpUserTimeout", 0),
+            ("sockopt_tcp_window_clamp", "tcpWindowClamp", 0),
+            ("sockopt_tcp_max_seg", "tcpMaxSeg", 0),
+        ):
+            value = self._studio_int(tag, raw, key, minimum=minimum,
+                                     allow_hex=(target == "mark"))
+            if value is not None:
+                sockopt[target] = value
+        for key, target in (
+            ("sockopt_tcp_fast_open", "tcpFastOpen"),
+            ("sockopt_tcp_no_delay", "tcpNoDelay"),
+            ("sockopt_tcp_mptcp", "tcpMptcp"),
+            ("sockopt_penetrate", "penetrate"),
+            ("sockopt_v6only", "v6only"),
+        ):
+            if raw.get(key) is not None:
+                value = self._studio_bool(raw[key])
+                if value:  # xray's own defaults are false: omit the no-op
+                    sockopt[target] = True
+        if self._studio_bool(raw.get("accept_proxy_protocol")):
+            if net not in self._TRANSPORT_LIKE_NETWORKS and net not in (
+                    "ws", "httpupgrade", "xhttp", "grpc"):
+                raise CoreError(
+                    f"inbound '{tag}': the PROXY protocol needs a stream that "
+                    f"rides TCP — transport '{net}' cannot carry it.")
+            sockopt["acceptProxyProtocol"] = True
+        congestion = str(raw.get("sockopt_tcp_congestion") or "").strip()
+        if congestion:
+            if not congestion.replace("_", "").isalnum():
+                raise CoreError(
+                    f"inbound '{tag}': tcpCongestion '{congestion}' is not a "
+                    "kernel congestion-control name.")
+            sockopt["tcpCongestion"] = congestion
+        strategy = str(raw.get("sockopt_domain_strategy") or "").strip()
+        if strategy:
+            if strategy not in self._SOCKOPT_STRATEGIES:
+                raise CoreError(
+                    f"inbound '{tag}': domainStrategy '{strategy}' is not one "
+                    f"of {sorted(self._SOCKOPT_STRATEGIES)}.")
+            sockopt["domainStrategy"] = strategy
+        tproxy = str(raw.get("sockopt_tproxy") or "").strip()
+        if tproxy:
+            if tproxy not in self._SOCKOPT_TPROXY:
+                raise CoreError(
+                    f"inbound '{tag}': tproxy '{tproxy}' is not one of "
+                    f"{sorted(self._SOCKOPT_TPROXY)}.")
+            sockopt["tproxy"] = tproxy
+        for key, target in (("sockopt_interface", "interface"),
+                            ("sockopt_bind_address", "bindAddress")):
+            value = str(raw.get(key) or "").strip()
+            if value:
+                if any(ch.isspace() for ch in value):
+                    raise CoreError(f"inbound '{tag}': {key} cannot contain spaces.")
+                sockopt[target] = value
+        trusted = [line.strip() for line in
+                   str(raw.get("sockopt_trusted_xff") or "").replace(",", "\n").splitlines()
+                   if line.strip()]
+        if trusted:
+            if net not in self._TRUSTED_XFF_TRANSPORTS:
+                raise CoreError(
+                    f"inbound '{tag}': trustedXForwardedFor is only honoured by "
+                    "xray on WebSocket, HTTPUpgrade and XHTTP — on "
+                    f"'{net}' it would be accepted and silently ignored. Pick "
+                    "one of those transports, or clear the header list.")
+            sockopt["trustedXForwardedFor"] = trusted
+        custom = []
+        for index, line in enumerate(
+                str(raw.get("sockopt_custom") or "").splitlines(), start=1):
+            text = line.split("#", 1)[0].strip()
+            if not text:
+                continue
+            parts = [part.strip() for part in text.replace(" ", ":").split(":") if part.strip()]
+            if len(parts) != 3 or not all(part.isdigit() for part in parts):
+                raise CoreError(
+                    f"inbound '{tag}': custom sockopt line {index} ({text!r}) must "
+                    "be 'level:opt:value' with three integers, e.g. 6:19:1.")
+            level, opt, value = parts
+            custom.append({"type": "int", "system": "linux", "level": level,
+                           "opt": opt, "value": value})
+        if custom:
+            sockopt["customSockopt"] = custom
+        return sockopt
+
+    _SNIFF_PROTOCOLS = {"http", "tls", "quic", "fakedns"}
+
+    def _studio_sniffing(self, tag: str, raw: dict[str, Any]) -> dict[str, Any]:
+        """Wizard sniffing fields → ``inbound.sniffing``.
+
+        The historical hardcoded block (http/tls/quic + routeOnly) stays the
+        default; the wizard can now switch it off entirely (a pure port
+        forward, or a listener whose traffic must never be inspected) and pick
+        the override set.
+        """
+        if raw.get("sniffing_enabled") in (None, ""):
+            enabled = True
+        else:
+            enabled = self._studio_bool(raw["sniffing_enabled"])
+        if not enabled:
+            return {"enabled": False}
+        override = raw.get("dest_override")
+        if isinstance(override, str):
+            override = [part.strip() for part in override.split(",") if part.strip()]
+        override = [str(item) for item in (override or []) if str(item).strip()]
+        if not override:
+            override = ["http", "tls", "quic"]
+        unknown = sorted(set(override) - self._SNIFF_PROTOCOLS)
+        if unknown:
+            raise CoreError(
+                f"inbound '{tag}': sniffing cannot override {unknown} — xray "
+                f"knows {sorted(self._SNIFF_PROTOCOLS)}.")
+        excluded = [line.strip() for line in
+                    str(raw.get("sniffing_domains_excluded") or "").replace(",", "\n").splitlines()
+                    if line.strip()]
+        sniffing: dict[str, Any] = {"enabled": True, "destOverride": override}
+        if raw.get("sniffing_route_only") is not None:
+            sniffing["routeOnly"] = self._studio_bool(raw["sniffing_route_only"])
+        else:
+            sniffing["routeOnly"] = True
+        if self._studio_bool(raw.get("sniffing_metadata_only")):
+            sniffing["metadataOnly"] = True
+        if excluded:
+            sniffing["domainsExcluded"] = excluded
+        return sniffing
+
+    def _studio_allocate(self, tag: str, raw: dict[str, Any]) -> dict[str, Any]:
+        """Wizard buffering fields → ``inbound.allocate`` (buffer pooling)."""
+        strategy = str(raw.get("allocate_strategy") or "").strip()
+        refresh = self._studio_int(tag, raw, "allocate_refresh", minimum=1)
+        concurrency = self._studio_int(tag, raw, "allocate_concurrency", minimum=1)
+        if strategy and strategy not in ("always", "random"):
+            raise CoreError(
+                f"inbound '{tag}': allocate strategy '{strategy}' is not one of "
+                "['always', 'random'].")
+        allocate: dict[str, Any] = {}
+        if strategy:
+            allocate["strategy"] = strategy
+        if refresh is not None:
+            allocate["refresh"] = refresh
+        if concurrency is not None:
+            allocate["concurrency"] = concurrency
+        return allocate
 
     @staticmethod
     def _studio_tcp_settings(tag: str, raw: dict[str, Any]) -> dict[str, Any]:

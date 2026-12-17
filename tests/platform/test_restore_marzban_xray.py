@@ -186,10 +186,48 @@ class _Store:
         self.saved = document
 
 
+class _KV:
+    """Minimal KV store: the restore now also mirrors rows into the policy keys."""
+
+    def __init__(self):
+        self.values: dict = {}
+        self.writes: list[str] = []
+
+    async def get_value(self, key):
+        return self.values.get(key)
+
+    async def set_value(self, key, value):
+        self.values[key] = value
+        self.writes.append(key)
+
+
+class _Registry:
+    """Stand-in for OutboundManager (register/unregister/list)."""
+
+    def __init__(self):
+        self._rows: dict = {}
+
+    def list(self):
+        return list(self._rows.values())
+
+    def register(self, outbound):
+        self._rows[outbound.name] = outbound
+
+    def unregister(self, name):
+        self._rows.pop(name, None)
+
+
+class _Rules:
+    def validate(self, rules):
+        return list(rules)
+
+
 def _runtime(tmp_path, *, refuse=("AL",)):
     driver = SimpleNamespace(settings={"cert_dir": str(tmp_path / "certs")})
     return SimpleNamespace(core_manager=_Manager(driver, refuse=refuse),
-                           studio_store=_Store()), driver
+                           studio_store=_Store(), kv=_KV(), cipher=None,
+                           outbound_manager=_Registry(),
+                           routing_engine=_Rules()), driver
 
 
 def test_the_document_applies_whole_and_persists(archive_tree, tmp_path, monkeypatch):
@@ -225,6 +263,20 @@ def test_the_document_applies_whole_and_persists(archive_tree, tmp_path, monkeyp
     assert sorted(tag for tag, _ in written) == [
         "VLESS + WS + TLS", "VMESS+WS+NONE+5000"]
     assert report["counts"]["hosts_written"] == 2
+    # the restored graph is ALSO published on the Outbounds/Routing pages
+    # (rows only — the core keeps running the document itself)
+    assert report["counts"]["policy_outbounds"] == 1      # DE (direct/block are built-ins)
+    assert report["counts"]["policy_rules"] == 2          # DE rule + private-IP block
+    from app.cores.outbounds import OUTBOUNDS_KV_KEY
+    from app.cores.routing import RULES_KV_KEY
+    assert OUTBOUNDS_KV_KEY in runtime.kv.writes
+    assert RULES_KV_KEY in runtime.kv.writes
+    from app.cores.outbounds.repository import OutboundSecretCodec
+    mirrored = OutboundSecretCodec(None).decode(runtime.kv.values[OUTBOUNDS_KV_KEY])
+    assert [ob.name for ob in mirrored] == ["zg-DE"]
+    assert mirrored[0].settings["server_port"] == 1094
+    assert [row["action"] for row in runtime.kv.values[RULES_KV_KEY]] == [
+        "block", "route_to"]
 
 
 def test_a_refused_outbound_is_dropped_with_its_rules(archive_tree, tmp_path, monkeypatch):

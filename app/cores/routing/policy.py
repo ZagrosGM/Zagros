@@ -71,6 +71,45 @@ _TABLE_MIN = 11000
 _TABLE_SPAN = 18000
 _IFACE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
 
+# Proxy protocols the kernel policy plane can execute on this host. A profile
+# of one of these kinds whose egress is a loopback gateway in the panel's own
+# namespace (a restored country upstream, a local Tor/sing-box client, an
+# imported mirror row) is carried by the NATIVE core instead: see ``_native_only``.
+_NATIVE_ONLY_KINDS = frozenset({
+    OutboundKind.SOCKS, OutboundKind.HTTP, OutboundKind.VLESS,
+    OutboundKind.VMESS, OutboundKind.TROJAN, OutboundKind.SHADOWSOCKS,
+})
+_LOOPBACK_HOSTS = frozenset({
+    "127.0.0.1", "127.0.0.2", "localhost", "::1", "0:0:0:0:0:0:0:1",
+})
+
+
+def _native_only(settings: dict[str, Any] | None) -> bool:
+    """True when a proxy profile must stay in the native core's own routing.
+
+    Two signals, either of which is enough:
+
+    * ``settings.native_only`` — set by the restore mirror
+      (:mod:`app.platform.restore_policy`) and by anything else that imports a
+      profile the operator does not want a kernel dataplane for;
+    * a loopback ``server`` — a gateway served by another process in this very
+      network namespace.  A policy domain would move the core's egress into a
+      fresh namespace where that gateway does not listen, so the profile would
+      deploy "successfully" and route nowhere.
+
+    This never affects the native cores: they keep rendering the profile
+    exactly as before (``XrayDriver._outbound_to_native``), and routing rules
+    may reference it as usual.
+    """
+    settings = dict(settings or {})
+    flag = settings.get("native_only")
+    if isinstance(flag, str):
+        if flag.strip().lower() in {"1", "true", "yes", "on"}:
+            return True
+    elif bool(flag):
+        return True
+    return str(settings.get("server") or "").strip().lower() in _LOOPBACK_HOSTS
+
 # Profile directives that would execute code, expose a management socket, or
 # mutate host routes outside Zagros' policy domain.  Imported profiles are
 # data, not trusted root scripts.
@@ -402,6 +441,16 @@ class PolicyRoutingManager:
         Xray SOCKS inbound, so service packets genuinely traverse the Xray
         outbound process instead of relabelling a sing-box-only gateway.
         """
+        if kind in _NATIVE_ONLY_KINDS and _native_only(settings):
+            # A profile whose egress is a loopback gateway owned by another
+            # process in THIS namespace (a restored country upstream such as
+            # 127.0.0.1:1081, a local Tor client, an imported mirror row) must
+            # stay in the native core's own routing block. Giving it a policy
+            # domain would build a namespace/TUN whose gateway address is the
+            # only thing the core would then talk to: the loopback upstream
+            # does not exist inside that namespace, so the restored routing
+            # silently stops reaching the server it was restored for.
+            return None
         if kind is OutboundKind.SSH:
             return "ssh"
         if kind is OutboundKind.SOFTETHER_NATIVE:

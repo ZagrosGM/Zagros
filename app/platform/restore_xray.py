@@ -461,6 +461,8 @@ async def materialize_imported_xray_config(runtime, snapshot, report: dict[str, 
         f"{counts['xray_outbounds']} outbound(s), {counts['xray_routing_rules']} "
         "routing rule(s) — tags kept exactly as the source had them")
 
+    await _mirror_policy_store(runtime, doc, report)
+
     await _write_hosts(runtime, snapshot, report)
     names = list(usernames or [])
     if names:
@@ -470,6 +472,41 @@ async def materialize_imported_xray_config(runtime, snapshot, report: dict[str, 
         counts["users_synced"] = synced
         steps.append(f"{synced} imported user(s) attached to the restored listeners")
     return report
+
+
+async def _mirror_policy_store(runtime, document: dict[str, Any],
+                               report: dict[str, Any]) -> None:
+    """Publish the restored graph on the Outbounds/Routing pages too.
+
+    The restore serves the source document intact, but those two pages read the
+    panel's own KV store. Mirror the graph into it (rows only — nothing is
+    deployed, see :mod:`app.platform.restore_policy`) so the operator can see
+    and edit the restored outbounds and rules without opening Advanced Mode.
+    """
+    counts = report.setdefault("counts", {})
+    steps = report.setdefault("steps", [])
+    warnings = report.setdefault("warnings", [])
+    try:
+        from app.platform.restore_policy import mirror_policy_store
+
+        mirror, summary = await mirror_policy_store(runtime, document)
+    except Exception as exc:  # noqa: BLE001 — the panel runs now; pages are next
+        warnings.append(
+            "the restored outbounds/routing rules could not be published to the "
+            f"Outbounds and Routing pages ({exc}); the core keeps serving them "
+            "from its own configuration and Advanced Mode still shows them")
+        return
+    counts["policy_outbounds"] = summary.get("outbounds", 0)
+    counts["policy_rules"] = summary.get("rules", 0)
+    counts["policy_outbounds_total"] = summary.get("outbounds_total", 0)
+    counts["policy_rules_total"] = summary.get("rules_total", 0)
+    if summary.get("outbounds") or summary.get("rules"):
+        steps.append(
+            f"{summary.get('outbounds', 0)} outbound(s) and "
+            f"{summary.get('rules', 0)} routing rule(s) mirrored into the "
+            "Outbounds and Routing pages (saved, not redeployed — the restored "
+            "configuration is still what the core runs)")
+    warnings.extend(mirror.notes)
 
 
 async def _write_hosts(runtime, snapshot, report: dict[str, Any]) -> None:

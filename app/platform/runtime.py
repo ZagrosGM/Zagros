@@ -501,6 +501,22 @@ class PlatformRuntime:
                 self.outbound_manager.unregister(existing.name)
             for outbound in outbounds:
                 self.outbound_manager.register(outbound)
+            if await self._document_owns_routing(outbounds, rules):
+                # The restored core document IS the deployed routing graph and
+                # the stored rows are a mirror of it (see
+                # ``app.platform.restore_policy``). Redeploying that mirror on
+                # every boot would translate the document's own rules and
+                # write a second, equivalent graph into the core's managed
+                # store — drift without a behavioural gain, plus two core
+                # restarts. Register them (the Outbounds/Routing pages and
+                # ``routing/targets`` need the registry) and leave the core
+                # configuration the restore applied.
+                logger.info(
+                    "network policy hydration: %d outbound(s) and %d rule(s) are "
+                    "the mirror of the restored core document, which already "
+                    "carries its own routing — registered for the panel pages, "
+                    "not redeployed", len(outbounds), len(rules))
+                return set()
             await self.outbound_manager.deploy()
             await self.routing_engine.deploy(rules, outbounds=outbounds)
             logger.info(
@@ -511,6 +527,34 @@ class PlatformRuntime:
         except Exception as exc:  # noqa: BLE001 — report must fail closed
             logger.error("network policy hydration failed: %s", exc)
             return {"policy"}
+
+    async def _document_owns_routing(self, outbounds, rules) -> bool:
+        """True when the stored policy rows are only a mirror of the core document.
+
+        A restored Marzban/3x-ui panel keeps outbounds and rules inside its own
+        xray document; :mod:`app.platform.restore_policy` copies them into KV so
+        the Outbounds/Routing pages are not blank. That mirror must not be
+        *redeployed* over the document the restore applied: it is the same graph
+        expressed twice, and the deploy would replace the document's rules with
+        their translations and write a duplicate outbound set into the core's
+        managed store.
+
+        Only a pure mirror is skipped. As soon as the operator adds a row of
+        their own (or edits a name), hydration deploys again exactly as before.
+        """
+        if not outbounds or not rules:
+            return False
+        from app.platform.restore_policy import MIRROR_PREFIX, RULE_PREFIX
+
+        if not all(str(o.name).startswith(MIRROR_PREFIX) for o in outbounds):
+            return False
+        if not all(str(r.name).startswith(RULE_PREFIX) for r in rules):
+            return False
+        try:
+            document = await self.studio_store.get_document("xray")
+        except Exception:  # noqa: BLE001 — no studio store means no document
+            return False
+        return bool(((document or {}).get("routing") or {}).get("rules"))
 
     async def _write_boot_report(
         self, studio_deferred: set[str], account_deferred: set[str],

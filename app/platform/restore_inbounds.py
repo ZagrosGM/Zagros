@@ -38,48 +38,17 @@ def _hosts_by_tag(snapshot_hosts: list[dict[str, Any]]) -> dict[str, list[dict[s
     return grouped
 
 
-def _write_legacy_hosts(tag: str, hosts: list[dict[str, Any]]) -> int:
+def _write_legacy_hosts(tag: str, hosts: list[dict[str, Any]]):
     """Replace the panel default host row of a freshly created inbound with
     the entry points the source advertised (CDN front / real port / path).
+
     The legacy ``hosts`` table is what the xray subscription generator reads
     (Marzban parity) — the platform ``core_hosts`` table is skipped for xray
-    by design. Returns the number of rows written."""
-    from app.db import GetDB, crud
-    from app.models.proxy import ProxyHost as ProxyHostModify
+    by design. Returns ``(rows_written, warnings)``.
+    """
+    from app.platform.restore_hosts import write_legacy_hosts
 
-    models = []
-    for host in hosts:
-        if host.get("is_disabled"):
-            continue
-        data = {
-            "remark": str(host.get("remark") or tag)[:256],
-            "address": str(host.get("address") or "{SERVER_IP}")[:256],
-            "port": host.get("port"),
-            "sni": host.get("sni"),
-            "host": host.get("host"),
-            "path": host.get("path"),
-            "security": host.get("security") or "inbound_default",
-            "allowinsecure": bool(host.get("allowinsecure")),
-            "is_disabled": False,
-        }
-        fp = host.get("fingerprint")
-        if fp:
-            data["fingerprint"] = fp
-        try:
-            models.append(ProxyHostModify(**data))
-        except Exception as exc:  # noqa: BLE001 — one bad row must not kill the tag
-            logger.warning("restore: host row for %s dropped (%s): %s", tag, exc, data)
-    if not models:
-        return 0
-    with GetDB() as db:
-        crud.update_hosts(db, tag, models)
-    try:
-        from app import xray as _xray
-
-        _xray.hosts.update()
-    except Exception:  # noqa: BLE001 — rows are persisted; cache refreshes on reload
-        pass
-    return len(models)
+    return write_legacy_hosts(tag, hosts)
 
 
 async def materialize_imported_inbounds(runtime, snapshot, report: dict[str, Any],
@@ -170,8 +139,10 @@ async def materialize_imported_inbounds(runtime, snapshot, report: dict[str, Any
         rows = hosts_by_tag.get(tag) or []
         if rows:
             try:
-                counts["hosts_written"] += await asyncio.to_thread(
+                host_count, host_warnings = await asyncio.to_thread(
                     _write_legacy_hosts, tag, rows)
+                counts["hosts_written"] += host_count
+                warnings.extend(host_warnings)
             except Exception as exc:  # noqa: BLE001
                 warnings.append(f"inbound '{tag}': host entries were not written: {exc}")
 

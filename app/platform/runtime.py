@@ -482,6 +482,16 @@ class PlatformRuntime:
         try:
             raw_outbounds = await self.kv.get_value("admin.outbounds.v1") or []
             raw_rules = await self.kv.get_value("admin.routing.rules.v1") or []
+            if not raw_outbounds and not raw_rules:
+                # Nothing was ever stored here. Deploying that emptiness used
+                # to strip the routing graph of a RESTORED core configuration
+                # (Marzban carries its rules inside xray_config.json, not in
+                # this KV) — a restore looked complete until the next boot.
+                # Absent desired state means "leave the engine alone".
+                logger.info(
+                    "network policy hydration: no persisted outbound/rule "
+                    "documents — the running core configuration is left as is")
+                return set()
             from app.cores.outbounds.repository import OutboundSecretCodec
             from app.cores.routing.model import RoutingRule
 

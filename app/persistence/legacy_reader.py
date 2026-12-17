@@ -30,6 +30,17 @@ class LegacySnapshot:
     #: spec: {tag, protocol, port, listen, settings{transport, security,
     #: path, host, service_name, sni, ...}, remark, enabled, notes[]}.
     inbounds: list[dict[str, Any]] = field(default_factory=list)
+    #: the source's whole xray configuration document when the panel keeps it
+    #: OUTSIDE the database (Marzban: ``marzban_data/xray_config.json``).
+    #: Restore carries it (plus the certificate PEM material it references)
+    #: so the xray core ends up with the source's exact inbound / outbound /
+    #: routing set. ``inbounds`` above stays the DATABASE-carried listener
+    #: specs (3x-ui); the two are mutually exclusive per source today.
+    xray_document: dict[str, Any] | None = None
+    xray_certificates: list[dict[str, Any]] = field(default_factory=list)
+    #: rows of the Marzban-heritage ``tls`` table (one legacy self-signed
+    #: certificate pair), carried for fidelity of the legacy store.
+    tls: list[dict[str, Any]] = field(default_factory=list)
 
 
 _TABLES: dict[str, str] = {
@@ -41,6 +52,7 @@ _TABLES: dict[str, str] = {
     "admins": "SELECT * FROM admins",
     "usage_reset_logs": "SELECT * FROM user_usage_logs",
     "node_user_usages": "SELECT * FROM node_user_usages",
+    "tls": "SELECT * FROM tls",
 }
 
 

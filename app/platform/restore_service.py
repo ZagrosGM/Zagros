@@ -217,6 +217,13 @@ class RestoreReport:
     # thread-bound row importer.
     pending_inbounds: list[dict[str, Any]] = field(default_factory=list, repr=False)
     pending_hosts: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    # a source that keeps its xray configuration OUTSIDE the database
+    # (Marzban: marzban_data/xray_config.json) hands it over whole — the
+    # listeners, outbounds and routing rules are restored as ONE document by
+    # the API layer, together with the certificate material it references.
+    pending_xray_document: dict[str, Any] | None = field(default=None, repr=False)
+    pending_xray_certificates: list[dict[str, Any]] = field(
+        default_factory=list, repr=False)
     imported_usernames: list[str] = field(default_factory=list, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
@@ -375,9 +382,38 @@ def _resolve_database(archive: Path, source: str,
 
 
 def _legacy_import(snapshot, legacy_session_factory, dry_run: bool):
-    from app.persistence.legacy_import import import_users
+    """Write the source's rows into the store the panel actually manages.
 
-    return import_users(snapshot, legacy_session_factory, dry_run=dry_run)
+    Order is load-bearing: admins first (users carry ``admin_id``), then the
+    users, then the ledgers that hang off them. Every step is idempotent, so a
+    re-run converges instead of duplicating.
+    """
+    from app.persistence import legacy_import
+
+    admins = legacy_import.import_admins(snapshot, legacy_session_factory,
+                                         dry_run=dry_run)
+    users = legacy_import.import_users(snapshot, legacy_session_factory,
+                                       admin_ids=admins.get("admin_ids"),
+                                       dry_run=dry_run)
+    logs = legacy_import.import_usage_reset_logs(snapshot, legacy_session_factory,
+                                                 dry_run=dry_run)
+    nodes = legacy_import.import_nodes(snapshot, legacy_session_factory,
+                                       dry_run=dry_run)
+    tls = legacy_import.import_tls_row(snapshot, legacy_session_factory,
+                                       dry_run=dry_run)
+    users["warnings"] = (list(users.get("warnings") or [])
+                         + list(admins["warnings"]) + list(logs["warnings"])
+                         + list(nodes["warnings"]) + list(tls["warnings"]))
+    users.update({
+        "panel_admins_created": admins["created"],
+        "panel_nodes_created": nodes["created"],
+        "panel_usage_logs_imported": logs["imported"],
+        "panel_usage_logs_without_user": logs["skipped_no_user"],
+        "panel_usage_logs_unknown_user": logs["skipped_unknown_user"],
+        "panel_usage_logs_duplicate": logs["skipped_duplicate"],
+        "panel_tls_imported": tls["imported"],
+    })
+    return users
 
 
 def _read_with_fallback(db_path: Path, source: str, report: RestoreReport):
@@ -405,6 +441,39 @@ def _read_with_fallback(db_path: Path, source: str, report: RestoreReport):
                 f"reading it as {source} found no users — imported as {other} instead.")
             return retry, retry_notes, other
     return snapshot, notes, source
+
+
+def _attach_xray_payload(archive: Path, snapshot, report: RestoreReport, *,
+                         apply: bool) -> None:
+    """Pick the source's whole xray document (and its certs) out of the upload."""
+    staging = archive.parent / ".extract"
+    if not staging.is_dir():
+        return  # a bare database/dump upload carries no core configuration
+    from app.platform import restore_xray
+
+    try:
+        payload = restore_xray.read_payload(staging)
+    except Exception as exc:  # noqa: BLE001 — never fail the import on this
+        report.warnings.append(f"the source's xray configuration could not be read: {exc}")
+        return
+    report.warnings.extend(payload.warnings)
+    report.notes.extend(payload.notes)
+    if not payload.document:
+        return
+    snapshot.xray_document = payload.document
+    snapshot.xray_certificates = payload.certificates
+    report.pending_xray_document = payload.document
+    report.pending_xray_certificates = payload.certificates
+    report.counts.update(payload.counts)
+    report.steps.append(
+        f"xray configuration found in the archive ({payload.origin}): "
+        f"{report.counts['xray_inbounds']} inbound(s), "
+        f"{report.counts['xray_outbounds']} outbound(s), "
+        f"{report.counts['xray_routing_rules']} routing rule(s)"
+        + (f", {report.counts['xray_certificates']} certificate pair(s)" if
+           report.counts["xray_certificates"] else "")
+        + (" — restored with their exact tags" if apply
+           else " — applying restores them with their exact tags"))
 
 
 def _inspect_foreign(archive: Path, source: str, report: RestoreReport, *,
@@ -444,6 +513,13 @@ def _inspect_foreign(archive: Path, source: str, report: RestoreReport, *,
                 for note in item.get("notes") or []:
                     report.notes.append(f"inbound {item.get('tag')}: {note}")
 
+        # A source that keeps its xray configuration OUTSIDE the database
+        # (Marzban: marzban_data/xray_config.json) carries its listeners,
+        # outbounds, routing rules and certificates right there. Reading the
+        # database alone is why a restored Marzban panel used to come up with
+        # users and zero inbounds.
+        _attach_xray_payload(archive, snapshot, report, apply=apply)
+
         if session_factory is None or cipher is None or users_repo is None:
             report.warnings.append("preview only — the importer is not wired to a session")
             return report
@@ -467,7 +543,32 @@ def _inspect_foreign(archive: Path, source: str, report: RestoreReport, *,
             panel = _legacy_import(snapshot, legacy_session_factory, not apply)
             report.counts.update({"panel_users": panel["created"],
                                   "panel_proxies": panel["proxies_created"],
-                                  "panel_users_already_present": panel["skipped_existing"]})
+                                  "panel_users_already_present": panel["skipped_existing"],
+                                  "panel_admins": panel.get("panel_admins_created", 0),
+                                  "panel_nodes": panel.get("panel_nodes_created", 0),
+                                  "panel_usage_logs": panel.get(
+                                      "panel_usage_logs_imported", 0)})
+            if panel.get("panel_admins_created"):
+                report.steps.append(
+                    f"{panel['panel_admins_created']} admin(s) written to the panel's "
+                    "own admin table (the users' owner and the login path)")
+            if panel.get("panel_nodes_created"):
+                report.steps.append(
+                    f"{panel['panel_nodes_created']} node(s) written to the panel's "
+                    "own node table — they re-connect their agent before serving")
+            logs_imported = panel.get("panel_usage_logs_imported") or 0
+            if logs_imported or panel.get("panel_usage_logs_without_user"):
+                report.steps.append(
+                    f"{logs_imported} usage-reset row(s) imported — imported users "
+                    "keep their LIFETIME usage, not just the current cycle")
+            if panel.get("panel_usage_logs_without_user"):
+                report.warnings.append(
+                    f"{panel['panel_usage_logs_without_user']} usage-reset row(s) in "
+                    "the source have no user (deleted users' history) and cannot be "
+                    "attributed — they were skipped, not guessed")
+            if panel.get("panel_usage_logs_duplicate"):
+                report.counts["panel_usage_logs_duplicate"] = panel[
+                    "panel_usage_logs_duplicate"]
             restricted = panel.get("proxies_restricted") or 0
             if restricted:
                 report.counts["panel_proxies_restricted"] = restricted

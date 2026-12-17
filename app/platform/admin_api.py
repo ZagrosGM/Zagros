@@ -4509,7 +4509,28 @@ async def apply_restore_archive(body: dict, request: Request,
     # The archive is staging-only once applied; keep nothing behind.
     await asyncio.to_thread(restore_service.discard, path)
     payload = report.to_dict()
-    if source != "zagros" and report.pending_inbounds:
+    if source != "zagros" and report.pending_xray_document:
+        # The source panel kept its xray configuration OUTSIDE the database
+        # (Marzban: marzban_data/xray_config.json). Restore it as ONE studio
+        # document — exact tags, outbounds and routing rules — with the
+        # certificate material it references, then write its hosts.
+        from app.persistence.legacy_reader import LegacySnapshot
+        from app.platform.restore_xray import materialize_imported_xray_config
+
+        snapshot = LegacySnapshot(
+            hosts=report.pending_hosts,
+            xray_document=report.pending_xray_document,
+            xray_certificates=report.pending_xray_certificates)
+        try:
+            payload = await materialize_imported_xray_config(
+                runtime, snapshot, payload, usernames=report.imported_usernames)
+        except Exception as exc:  # noqa: BLE001 — rows are in; say what failed
+            logger.warning("restore: xray configuration restore failed: %s", exc)
+            payload.setdefault("warnings", []).append(
+                "the users, hosts and admins were imported but the archive's xray "
+                f"configuration could not be applied: {exc} — paste "
+                "marzban_data/xray_config.json in Config Studio → Advanced Mode")
+    elif source != "zagros" and report.pending_inbounds:
         # 3x-ui carries its listeners in the database: create them on the
         # xray core (studio transaction — async, under the core lock) and
         # attach the imported users, so "imported" means "can connect".

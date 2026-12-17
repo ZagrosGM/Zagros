@@ -84,3 +84,23 @@ def test_released_kv_shapes_replay_without_version_specific_loss(released_baseli
     assert deferred == set()
     assert events[0] == ("outbounds", ["legacy-wg"])
     assert events[1][1] == ["legacy-rule"]
+
+
+def test_an_empty_kv_leaves_the_running_core_configuration_alone() -> None:
+    """A restored Marzban panel keeps its rules INSIDE xray_config.json.
+
+    ``admin.outbounds.v1``/``admin.routing.rules.v1`` were never written on
+    that panel, so replaying "nothing" used to strip the routing graph of the
+    freshly restored document on the very next boot — the restore looked
+    complete until the panel restarted.
+    """
+    events = []
+    runtime = object.__new__(PlatformRuntime)
+    runtime.kv = KV([], [])
+    runtime.outbound_manager = Outbounds(events)
+    runtime.routing_engine = Routing(events)
+
+    deferred = asyncio.run(runtime._hydrate_network_policy())
+
+    assert deferred == set()
+    assert events == []          # nothing registered, nothing deployed

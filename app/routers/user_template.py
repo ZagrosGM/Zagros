@@ -37,6 +37,7 @@ def add_user_template(
 
 @router.get("/user_template/{template_id}", response_model=UserTemplateResponse)
 def get_user_template_endpoint(
+    db: Session = Depends(get_db),
     dbuser_template: UserTemplateResponse = Depends(get_user_template),
     admin: Admin = Depends(Admin.get_current)):
     """Get User Template information with id"""

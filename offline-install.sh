@@ -301,6 +301,86 @@ case "\${1:-help}" in
     set -a; source "\${ENV_FILE}"; set +a
     exec "\${BIN}" cli "\$@"
     ;;
+  install-core)
+    shift
+    CORE_NAME="\${1:-xray}"
+    echo "Installing core '\${CORE_NAME}' into /var/lib/zagros/cores/\${CORE_NAME}/bin/..."
+    set -a; source "\${ENV_FILE}"; set +a
+    mkdir -p "/var/lib/zagros/cores/\${CORE_NAME}/bin"
+    case "\${CORE_NAME}" in
+      xray)
+        ARCH="$(uname -m)"
+        case "\${ARCH}" in
+          x86_64|amd64) XARCH="64" ;;
+          aarch64|arm64) XARCH="arm64-v8a" ;;
+          *) echo "Unsupported arch: \${ARCH}"; exit 1 ;;
+        esac
+        TMPD="$(mktemp -d)"
+        curl -fL "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-\${XARCH}.zip" -o "\${TMPD}/xray.zip"
+        python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "\${TMPD}/xray.zip" "/var/lib/zagros/cores/xray/bin"
+        chmod +x /var/lib/zagros/cores/xray/bin/xray
+        rm -rf "\${TMPD}"
+        echo "[OK] xray installed to /var/lib/zagros/cores/xray/bin/xray"
+        ;;
+      sing-box|singbox)
+        echo "Downloading latest sing-box release..."
+        ARCH="$(uname -m)"
+        case "\${ARCH}" in
+          x86_64|amd64) SARCH="amd64" ;;
+          aarch64|arm64) SARCH="arm64" ;;
+          *) echo "Unsupported arch: \${ARCH}"; exit 1 ;;
+        esac
+        URL="$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep -oE "https://[^\"]+linux-\${SARCH}\\.tar\\.gz" | head -n1)"
+        TMPD="$(mktemp -d)"
+        curl -fL "\${URL}" -o "\${TMPD}/sb.tar.gz"
+        tar -xzf "\${TMPD}/sb.tar.gz" -C "\${TMPD}" --strip-components=1
+        mv "\${TMPD}/sing-box" /var/lib/zagros/cores/sing-box/bin/sing-box
+        chmod +x /var/lib/zagros/cores/sing-box/bin/sing-box
+        rm -rf "\${TMPD}"
+        echo "[OK] sing-box installed to /var/lib/zagros/cores/sing-box/bin/sing-box"
+        ;;
+      *)
+        echo "Unknown core: \${CORE_NAME}. Supported: xray, sing-box"
+        echo "For other cores, install via Dashboard -> Cores, or use: zagros import-core <file.tar.gz> <core_name>"
+        exit 1
+        ;;
+    esac
+    systemctl restart "\${SERVICE}" || true
+    ;;
+  import-core)
+    shift
+    ARCHIVE="\${1:-}"
+    CORE_NAME="\${2:-}"
+    if [[ -z "\${ARCHIVE}" || ! -f "\${ARCHIVE}" ]]; then
+      echo "Usage: zagros import-core /path/to/core.tar.gz [core_name]"
+      exit 1
+    fi
+    if [[ -z "\${CORE_NAME}" ]]; then
+      BASE="$(basename "\${ARCHIVE}")"
+      case "\${BASE,,}" in
+        *xray*) CORE_NAME="xray" ;;
+        *sing*box*) CORE_NAME="sing-box" ;;
+        *hysteria*) CORE_NAME="hysteria2" ;;
+        *tuic*) CORE_NAME="tuic" ;;
+        *) CORE_NAME="xray" ;;
+      esac
+    fi
+    DEST="/var/lib/zagros/cores/\${CORE_NAME}/bin"
+    TMPD="$(mktemp -d)"
+    echo "Importing '\${ARCHIVE}' as core '\${CORE_NAME}' into \${DEST}..."
+    case "\${ARCHIVE}" in
+      *.tar.gz|*.tgz) tar -xzf "\${ARCHIVE}" -C "\${TMPD}" ;;
+      *.tar.xz)       tar -xJf "\${ARCHIVE}" -C "\${TMPD}" ;;
+      *.zip)          python3 -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "\${ARCHIVE}" "\${TMPD}" ;;
+      *)              cp "\${ARCHIVE}" "\${TMPD}/\${CORE_NAME}" ;;
+    esac
+    mkdir -p "\${DEST}"
+    cp -af "\${TMPD}/." "\${DEST}/"
+    find "\${DEST}" -maxdepth 2 -type f -exec chmod +x {} + 2>/dev/null || true
+    rm -rf "\${TMPD}"
+    echo "[OK] Core '\${CORE_NAME}' imported to \${DEST}"
+    systemctl restart "\${SERVICE}" || true
+    ;;
   admin|subscription|user)
     set -a; source "\${ENV_FILE}"; set +a
     exec "\${BIN}" cli "\$@"

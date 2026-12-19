@@ -274,12 +274,34 @@ case "\${1:-help}" in
   logs)      journalctl -u "\${SERVICE}" -f -n 100 ;;
   version)   "\${BIN}" --version ;;
   config)    \${EDITOR:-nano} "\${ENV_FILE}" ;;
+  doctor)
+    echo "=== Zagros Doctor ==="
+    systemctl is-active --quiet "\${SERVICE}" && echo "[OK] service: active" || echo "[FAIL] service: not active"
+    [[ -f "\${ENV_FILE}" ]] && echo "[OK] env: \${ENV_FILE}" || echo "[FAIL] env missing: \${ENV_FILE}"
+    [[ -x "\${BIN}" ]] && echo "[OK] binary: \${BIN}" || echo "[FAIL] binary missing: \${BIN}"
+    [[ -d "${DATA_DIR}" ]] && echo "[OK] data dir: ${DATA_DIR}" || echo "[FAIL] data dir missing: ${DATA_DIR}"
+    curl -sS -o /dev/null -w "[HTTP] GET / -> %{http_code}\n" http://127.0.0.1:8000/ || echo "[FAIL] HTTP / unreachable"
+    curl -sS -o /dev/null -w "[HTTP] GET /dashboard/ -> %{http_code}\n" http://127.0.0.1:8000/dashboard/ || echo "[FAIL] HTTP /dashboard/ unreachable"
+    ;;
+  advanced)
+    shift
+    set -a; source "\${ENV_FILE}"; set +a
+    case "\${1:-help}" in
+      create-admin)
+        shift
+        exec "\${BIN}" cli admin create "\$@"
+        ;;
+      *)
+        exec "\${BIN}" cli "\$@"
+        ;;
+    esac
+    ;;
   cli)
     shift
     set -a; source "\${ENV_FILE}"; set +a
     exec "\${BIN}" cli "\$@"
     ;;
-  admin|subscription|user|node|backup|restore|core)
+  admin|subscription|user)
     set -a; source "\${ENV_FILE}"; set +a
     exec "\${BIN}" cli "\$@"
     ;;
@@ -292,8 +314,11 @@ case "\${1:-help}" in
     echo "Zagros binary & service removed. Data in ${DATA_DIR} and config in ${ENV_FILE} were kept."
     ;;
   *)
-    echo "Usage: zagros {start|stop|restart|status|logs|version|config|cli|admin|uninstall}"
-    echo "  Run 'zagros cli --help' for all panel CLI commands (e.g. 'zagros cli admin create')."
+    echo "Usage: zagros {start|stop|restart|status|logs|version|config|doctor|advanced|cli|admin|subscription|user|uninstall}"
+    echo "  Examples:"
+    echo "    zagros doctor"
+    echo "    zagros advanced create-admin --username admin --password admin --sudo"
+    echo "    zagros cli admin create --username admin --password admin --sudo"
     ;;
 esac
 EOF

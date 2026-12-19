@@ -34,7 +34,9 @@ if len(sys.argv) > 1 and sys.argv[1] == "cli":
         spec = importlib.util.spec_from_file_location("zagros_cli", cli_path)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        if hasattr(mod, "cli"):
+        if hasattr(mod, "app"):
+            mod.app(prog_name="zagros cli")
+        elif hasattr(mod, "cli"):
             mod.cli()
         raise SystemExit(0)
     else:

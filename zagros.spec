@@ -83,6 +83,9 @@ hiddenimports += collect_submodules("app")
 hiddenimports += collect_submodules("xray_api")
 hiddenimports += collect_submodules("uvicorn")
 hiddenimports += collect_submodules("alembic")
+hiddenimports += collect_submodules("passlib")
+hiddenimports += collect_submodules("bcrypt")
+hiddenimports += collect_submodules("sqlalchemy.dialects")
 
 a = Analysis(
     ["pyinstaller_entry.py"],

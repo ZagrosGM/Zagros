@@ -12,6 +12,7 @@ datas = [
     ("alembic.ini", "."),
     ("xray_config.json", "."),
     ("app/dashboard/build", "app/dashboard/build"),
+    ("xray_api", "xray_api"),
 ]
 
 # Include alembic migrations directory if present

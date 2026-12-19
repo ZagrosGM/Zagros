@@ -11,6 +11,7 @@ block_cipher = None
 datas = [
     ("alembic.ini", "."),
     ("xray_config.json", "."),
+    ("zagros-cli.py", "."),
     ("app/dashboard/build", "app/dashboard/build"),
     ("xray_api", "xray_api"),
 ]
@@ -80,6 +81,7 @@ hiddenimports = [
 
 # Dynamically collect all Zagros app submodules (including app.cores.drivers.*)
 hiddenimports += collect_submodules("app")
+hiddenimports += collect_submodules("cli")
 hiddenimports += collect_submodules("xray_api")
 hiddenimports += collect_submodules("uvicorn")
 hiddenimports += collect_submodules("alembic")

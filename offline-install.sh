@@ -11,8 +11,9 @@ set -euo pipefail
 INSTALL_DIR="/opt/zagros"
 BIN_DIR="${INSTALL_DIR}/bin"
 DATA_DIR="/var/lib/zagros"
-CONFIG_DIR="/etc/zagros"
+CONFIG_DIR="/opt/zagros"
 ENV_FILE="${CONFIG_DIR}/.env"
+LEGACY_ENV_FILE="/etc/zagros/.env"
 SERVICE_FILE="/etc/systemd/system/zagros.service"
 CLI_PATH="/usr/local/bin/zagros"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -77,6 +78,13 @@ set_env_kv() {
 }
 
 setup_database() {
+  # Migrate legacy /etc/zagros/.env to /opt/zagros/.env if present
+  if [[ ! -f "${ENV_FILE}" && -f "${LEGACY_ENV_FILE}" ]]; then
+    mkdir -p "${CONFIG_DIR}"
+    cp -a "${LEGACY_ENV_FILE}" "${ENV_FILE}"
+    log_ok "Migrated existing .env from ${LEGACY_ENV_FILE} to ${ENV_FILE}."
+  fi
+
   # If updating an existing installation that already has SQLALCHEMY_DATABASE_URL, offer to keep it
   if [[ -f "${ENV_FILE}" ]] && grep -qE "^SQLALCHEMY_DATABASE_URL=" "${ENV_FILE}"; then
     echo ""
@@ -257,16 +265,26 @@ case "\${1:-help}" in
   logs)      journalctl -u "\${SERVICE}" -f -n 100 ;;
   version)   "\${BIN}" --version ;;
   config)    \${EDITOR:-nano} "\${ENV_FILE}" ;;
+  cli)
+    shift
+    set -a; source "\${ENV_FILE}"; set +a
+    exec "\${BIN}" cli "\$@"
+    ;;
+  admin|subscription|user|node|backup|restore|core)
+    set -a; source "\${ENV_FILE}"; set +a
+    exec "\${BIN}" cli "\$@"
+    ;;
   uninstall)
     systemctl stop "\${SERVICE}" || true
     systemctl disable "\${SERVICE}" || true
     rm -f "${SERVICE_FILE}" "${CLI_PATH}"
     rm -rf "${BIN_DIR}"
     systemctl daemon-reload
-    echo "Zagros binary & service removed. Data in ${DATA_DIR} and config in ${CONFIG_DIR} were kept."
+    echo "Zagros binary & service removed. Data in ${DATA_DIR} and config in ${ENV_FILE} were kept."
     ;;
   *)
-    echo "Usage: zagros {start|stop|restart|status|logs|version|config|uninstall}"
+    echo "Usage: zagros {start|stop|restart|status|logs|version|config|cli|admin|uninstall}"
+    echo "  Run 'zagros cli --help' for all panel CLI commands (e.g. 'zagros cli admin create')."
     ;;
 esac
 EOF

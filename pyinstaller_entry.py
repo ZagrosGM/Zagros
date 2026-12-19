@@ -1,7 +1,9 @@
 """
 Dedicated entrypoint for PyInstaller frozen binary builds of Zagros.
-Passes the FastAPI `app` object directly to uvicorn instead of the string
-"main:app", which avoids dynamic import failures inside the frozen bundle.
+Supports:
+  - `zagros --version`          : print version
+  - `zagros cli [args...]`      : run the real Zagros CLI (zagros-cli.py)
+  - `zagros` (no args)          : run Alembic migrations + start Uvicorn
 """
 import logging
 import os
@@ -9,17 +11,59 @@ import sys
 
 import uvicorn
 
-# Ensure working directory / env files are respected
+# Ensure bundle directory is on sys.path
 if getattr(sys, "frozen", False):
     BUNDLE_DIR = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
     if BUNDLE_DIR not in sys.path:
         sys.path.insert(0, BUNDLE_DIR)
+else:
+    BUNDLE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# Optional CLI subcommand passthrough: `zagros --version`
+# Version check
 if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-v"):
     from app import __version__
     print(__version__)
     raise SystemExit(0)
+
+# Real CLI passthrough: `zagros cli ...`
+if len(sys.argv) > 1 and sys.argv[1] == "cli":
+    sys.argv = [sys.argv[0]] + sys.argv[2:]
+    import importlib.util
+    cli_path = os.path.join(BUNDLE_DIR, "zagros-cli.py")
+    if os.path.isfile(cli_path):
+        spec = importlib.util.spec_from_file_location("zagros_cli", cli_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        if hasattr(mod, "cli"):
+            mod.cli()
+        raise SystemExit(0)
+    else:
+        from cli import app as cli_app
+        cli_app()
+        raise SystemExit(0)
+
+
+def run_migrations() -> None:
+    """Ensure database schema is created/upgraded before serving traffic."""
+    logger = logging.getLogger("zagros.migrations")
+    ini_path = os.path.join(BUNDLE_DIR, "alembic.ini")
+    script_loc = os.path.join(BUNDLE_DIR, "app", "db", "migrations")
+    if not os.path.isfile(ini_path) or not os.path.isdir(script_loc):
+        logger.warning("alembic.ini or migrations directory not found; skipping auto-migration.")
+        return
+    try:
+        from alembic import command
+        from alembic.config import Config
+        from config import SQLALCHEMY_DATABASE_URL
+
+        cfg = Config(ini_path)
+        cfg.set_main_option("script_location", script_loc)
+        cfg.set_main_option("sqlalchemy.url", SQLALCHEMY_DATABASE_URL)
+        command.upgrade(cfg, "head")
+        logger.info("Database migrations applied (head).")
+    except Exception as exc:
+        logger.warning("Automatic database migration failed: %s", exc)
+
 
 from main import app, logger, validate_cert_and_key, _warn_plain_http  # noqa: E402
 from app.platform.bindargs import BindArgsError, compute_bind_args  # noqa: E402
@@ -38,6 +82,8 @@ from config import (  # noqa: E402
 
 
 def main() -> None:
+    run_migrations()
+
     ca_type = UVICORN_SSL_CA_TYPE if UVICORN_SSL_CA_TYPE in ("public", "private") else "public"
 
     try:

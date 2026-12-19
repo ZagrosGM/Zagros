@@ -13,6 +13,7 @@ datas = [
     ("xray_config.json", "."),
     ("zagros-cli.py", "."),
     (".env.example", "."),
+    ("cli", "cli"),
     ("app/dashboard/build", "app/dashboard/build"),
     ("xray_api", "xray_api"),
 ]

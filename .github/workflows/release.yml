@@ -1,16 +1,10 @@
 name: Release
 
-# One unified pipeline for every release line. Tag shapes:
-#   v1.2.3              stable        → GitHub Release (not a prerelease) + :latest
-#   v1.2.3-alpha.N      alpha channel → prerelease
-#   v1.2.3-beta.N       beta channel  → prerelease
-#   v1.2.3-rc.N         rc channel    → prerelease
-# The image is published EXCLUSIVELY to GitHub Container Registry
-# (ghcr.io/zagrosgm/zagros). Docker Hub is not used.
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 env:
   IMAGE: ghcr.io/zagrosgm/zagros
@@ -34,9 +28,6 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pytest pytest-asyncio
 
-      # The suite lives in the private zagros-devkit repository so this tree
-      # ships only what a user runs. Without the token the checkout is not
-      # possible; the gate reports that plainly instead of failing the release.
       - name: Fetch the test suite from zagros-devkit
         id: devkit
         env:
@@ -50,11 +41,6 @@ jobs:
           git clone --depth 1 \
             "https://x-access-token:${DEVKIT_TOKEN}@github.com/ZagrosGM/zagros-devkit.git" \
             "${RUNNER_TEMP}/devkit"
-          # Copy the suite's CONTENTS into tests/ — a bare `cp -a src tests`
-          # NESTS when the panel tree itself ships a tests/ directory (it
-          # does since the round-8 regression tests), which broke every
-          # suite helper that resolves the repo root via parents[2]
-          # (alembic.ini not found → collection errors → release blocked).
           mkdir -p tests
           cp -a "${RUNNER_TEMP}/devkit/Zagros/tests"/. tests/
           echo "available=true" >> "$GITHUB_OUTPUT"
@@ -63,14 +49,10 @@ jobs:
         if: steps.devkit.outputs.available == 'true'
         run: python -m pytest tests -q
 
-      # f-verguard-1: the tag and the shipped version string must agree.
-      # The panel version regressed unnoticed before (v1.1.2 release carried
-      # `__version__ = "1.1.0"`), so a tagged release now hard-fails when
-      # app/__init__.py does not announce the same version.
       - name: Tag must match app/__init__.py __version__
+        if: startsWith(github.ref, 'refs/tags/')
         run: |
           declared="$(python -c 'from app import __version__; print(__version__)')"
-          # channel suffixes (v1.2.3-alpha.1) compare against the bare version
           tag="${GITHUB_REF_NAME#v}"; tag="${tag%%-*}"
           if [ "$declared" != "$tag" ]; then
             echo "::error title=Version mismatch::tag v$tag vs app/__init__.py __version__ $declared"
@@ -81,6 +63,7 @@ jobs:
   docker:
     name: Docker build → GHCR (amd64)
     needs: [test]
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -115,23 +98,111 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          # The pinned PPP client manifest is currently amd64-specific.
-          # Do not claim an arm64 image until matching package manifests exist.
           platforms: linux/amd64
           push: true
-          # deterministic manifest lists; attestation manifests are noise here
           provenance: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          # the OCI version label follows the tag, never a stale Dockerfile default
           build-args: |
             ZAGROS_VERSION=${{ github.ref_name }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+  build-binary:
+    name: Build binary (${{ matrix.arch }})
+    needs: [test]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: app/dashboard/package-lock.json
+
+      - name: Build dashboard frontend
+        working-directory: app/dashboard
+        env:
+          VITE_BASE_API: /api/
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Build accel-ppp from source
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl cmake make gcc libc6-dev linux-libc-dev \
+            libpcre2-dev libssl-dev
+          version="$(python3 -c 'import json;print(json.load(open("vendor/accel-ppp/manifest.json"))["version"])')"
+          url="$(python3 -c 'import json;print(json.load(open("vendor/accel-ppp/manifest.json"))["source"])')"
+          expected="$(python3 -c 'import json;print(json.load(open("vendor/accel-ppp/manifest.json"))["sha256"])')"
+          curl -fL --retry 3 --proto '=https' --tlsv1.2 -o /tmp/accel-ppp-source.tar.gz "$url"
+          echo "$expected  /tmp/accel-ppp-source.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/accel-src /tmp/accel-build /tmp/accel-stage /tmp/accel-bundle/sbin /tmp/accel-bundle/lib/accel-ppp
+          tar -xzf /tmp/accel-ppp-source.tar.gz -C /tmp/accel-src --strip-components=1
+          cmake -S /tmp/accel-src -B /tmp/accel-build \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/zagros/accel-ppp/1.14.0 \
+            -DLIB_SUFFIX= -DRADIUS=FALSE -DSHAPER=FALSE -DNETSNMP=FALSE -DLUA=FALSE \
+            -DBUILD_PPTP_DRIVER=FALSE -DBUILD_IPOE_DRIVER=FALSE \
+            -DBUILD_VLAN_MON_DRIVER=FALSE
+          cmake --build /tmp/accel-build --parallel "$(nproc)"
+          DESTDIR=/tmp/accel-stage cmake --install /tmp/accel-build
+          cp /tmp/accel-stage/opt/zagros/accel-ppp/1.14.0/sbin/accel-pppd /tmp/accel-bundle/sbin/accel-pppd
+          for module in libtriton.so libpptp.so libauth_mschap_v2.so libchap-secrets.so libippool.so libsigchld.so libpppd_compat.so liblog_file.so; do
+            found="$(find /tmp/accel-stage/opt -type f -name "$module" -print -quit)"
+            test -n "$found"
+            cp "$found" "/tmp/accel-bundle/lib/accel-ppp/$module"
+          done
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies & PyInstaller
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential gcc python3-dev libpq-dev
+          python -m pip install --upgrade pip setuptools
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build binary with PyInstaller
+        run: |
+          pyinstaller --clean --noconfirm zagros.spec
+          cp -a /tmp/accel-bundle dist/zagros/accel-ppp
+
+      - name: Package tarball with offline-install.sh
+        run: |
+          cp offline-install.sh dist/offline-install.sh
+          chmod +x dist/offline-install.sh
+          tar -czf "zagros-linux-${{ matrix.arch }}.tar.gz" -C dist zagros offline-install.sh
+          sha256sum "zagros-linux-${{ matrix.arch }}.tar.gz" > "zagros-linux-${{ matrix.arch }}.tar.gz.sha256"
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zagros-linux-${{ matrix.arch }}
+          path: |
+            zagros-linux-${{ matrix.arch }}.tar.gz
+            zagros-linux-${{ matrix.arch }}.tar.gz.sha256
+
   release:
     name: GitHub Release
-    needs: [docker]
+    needs: [docker, build-binary]
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -140,38 +211,51 @@ jobs:
         id: channel
         run: |
           case "${GITHUB_REF_NAME}" in
-            *-alpha.*) echo "name=alpha"     >> "$GITHUB_OUTPUT" ;;
-            *-beta.*)  echo "name=beta"      >> "$GITHUB_OUTPUT" ;;
-            *-rc.*)    echo "name=rc"        >> "$GITHUB_OUTPUT" ;;
+            *-alpha.*) echo "name=alpha"      >> "$GITHUB_OUTPUT" ;;
+            *-beta.*)  echo "name=beta"       >> "$GITHUB_OUTPUT" ;;
+            *-rc.*)    echo "name=rc"         >> "$GITHUB_OUTPUT" ;;
             *-*)       echo "name=prerelease" >> "$GITHUB_OUTPUT" ;;
-            *)         echo "name=stable"    >> "$GITHUB_OUTPUT" ;;
+            *)         echo "name=stable"     >> "$GITHUB_OUTPUT" ;;
           esac
+
+      - name: Download binary artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS
+        working-directory: release-assets
+        run: |
+          sha256sum zagros-linux-*.tar.gz > SHA256SUMS
+          rm -f *.sha256
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
+          files: |
+            release-assets/zagros-linux-amd64.tar.gz
+            release-assets/zagros-linux-arm64.tar.gz
+            release-assets/SHA256SUMS
           body: |
             ## Zagros ${{ github.ref_name }} (${{ steps.channel.outputs.name }})
 
-            **Image (GHCR only):**
-
-            ```
+            **Docker image (GHCR only):**
+            ```bash
             docker pull ${{ env.IMAGE }}:${{ github.ref_name }}
             ```
 
-            **Install / update on a VPS** (stable releases move the floating `latest` image tag, which the installer runs by default):
-
+            **Offline binary install (`amd64` / `arm64`, no Docker required):**
             ```bash
-            # Fresh install:
-            sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ZagrosGM/zagros-scripts/main/zagros.sh)" -- install
-
-            # Existing host (refreshes CLI / host agent / compose, then updates the panel):
-            sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ZagrosGM/zagros-scripts/main/zagros.sh)" -- update
-
-            # Pin this exact release instead (also how pre-releases are installed):
-            sudo env ZAGROS_SCRIPTS_REF=${{ github.ref_name }} bash -c "$(curl -fsSL https://raw.githubusercontent.com/ZagrosGM/zagros-scripts/${{ github.ref_name }}/zagros.sh)" -- update --version ${{ github.ref_name }}
+            ARCH=$(uname -m)
+            case "${ARCH}" in
+              x86_64 | x64 | amd64) ZAGROS_ARCH="amd64" ;;
+              armv8* | armv8 | arm64 | aarch64) ZAGROS_ARCH="arm64" ;;
+              *) ZAGROS_ARCH="amd64" ;;
+            esac
+            cd /root/
+            tar zxvf zagros-linux-${ZAGROS_ARCH}.tar.gz
+            sudo bash offline-install.sh
             ```
-
-            Curated change notes live in the [release notes](https://github.com/ZagrosGM/Zagros/releases).

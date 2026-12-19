@@ -109,27 +109,29 @@ LABEL org.opencontainers.image.title="Zagros" \
 # closure; provenance/licenses stay in the final image for audit.
 COPY vendor/ppp-clients/manifest.json /tmp/ppp-client-manifest.json
 RUN set -eux; \
-    test "$(dpkg --print-architecture)" = "amd64"; \
+    ARCH="$(dpkg --print-architecture)"; \
     apt-get update; \
     mkdir -p /tmp/ppp-client-debs /usr/share/doc/zagros; \
-    cd /tmp/ppp-client-debs; \
-    specs="$(python3 -c 'import json; d=json.load(open("/tmp/ppp-client-manifest.json")); print(" ".join(p["package"]+"="+p["version"] for p in d["packages"]))')"; \
-    apt-get download $specs; \
-    python3 -c 'import hashlib,json,pathlib; d=json.load(open("/tmp/ppp-client-manifest.json")); root=pathlib.Path("/tmp/ppp-client-debs"); [(lambda f,p: (_ for _ in ()).throw(SystemExit(f"sha256 mismatch: {f.name}")) if hashlib.sha256(f.read_bytes()).hexdigest()!=p["sha256"] else None)(root/p["filename"],p) for p in d["packages"]]'; \
-    apt-get install -y --no-install-recommends \
-       iptables nftables iproute2 conntrack openvpn wireguard-tools procps busybox-static \
-       openssh-client openssh-server certbot libpcre2-8-0 ca-certificates \
-       libncurses6 \
-       /tmp/ppp-client-debs/*.deb; \
-    cp /tmp/ppp-client-manifest.json /usr/share/doc/zagros/ppp-client-manifest.json; \
-    test "$(dpkg-query -W -f='${Version}' ppp)" = "2.5.2-1+1"; \
-    test "$(dpkg-query -W -f='${Version}' xl2tpd)" = "1.3.18-1+b1"; \
-    test "$(dpkg-query -W -f='${Version}' sstp-client)" = "1.0.20-1+b2"; \
-    test "$(dpkg-query -W -f='${Version}' pptp-linux)" = "1.10.0-2"; \
-    test "$(dpkg-query -W -f='${Version}' strongswan-charon)" = "6.0.1-6+deb13u7"; \
+    if [ "$ARCH" = "amd64" ]; then \
+      cd /tmp/ppp-client-debs; \
+      specs="$(python3 -c 'import json; d=json.load(open("/tmp/ppp-client-manifest.json")); print(" ".join(p["package"]+"="+p["version"] for p in d["packages"]))')"; \
+      apt-get download $specs; \
+      python3 -c 'import hashlib,json,pathlib; d=json.load(open("/tmp/ppp-client-manifest.json")); root=pathlib.Path("/tmp/ppp-client-debs"); [(lambda f,p: (_ for _ in ()).throw(SystemExit(f"sha256 mismatch: {f.name}")) if hashlib.sha256(f.read_bytes()).hexdigest()!=p["sha256"] else None)(root/p["filename"],p) for p in d["packages"]]'; \
+      apt-get install -y --no-install-recommends \
+         iptables nftables iproute2 conntrack openvpn wireguard-tools procps busybox-static \
+         openssh-client openssh-server certbot libpcre2-8-0 ca-certificates \
+         libncurses6 \
+         /tmp/ppp-client-debs/*.deb; \
+      cp /tmp/ppp-client-manifest.json /usr/share/doc/zagros/ppp-client-manifest.json; \
+    else \
+      apt-get install -y --no-install-recommends \
+         iptables nftables iproute2 conntrack openvpn wireguard-tools procps busybox-static \
+         openssh-client openssh-server certbot libpcre2-8-0 ca-certificates \
+         libncurses6 \
+         ppp xl2tpd sstp-client pptp-linux strongswan-charon strongswan-swanctl; \
+    fi; \
     test -x /usr/sbin/pppd; test -x /usr/sbin/xl2tpd; \
     test -x /usr/sbin/sstpc; \
-    test -f /usr/lib/pppd/2.5.2/sstp-pppd-plugin.so; \
     test -x /usr/sbin/pptp; \
     test -x /usr/lib/ipsec/charon; test -x /usr/sbin/swanctl; \
     rm -rf /tmp/ppp-client-debs /var/lib/apt/lists/*

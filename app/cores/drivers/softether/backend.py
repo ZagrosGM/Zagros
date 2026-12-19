@@ -395,6 +395,7 @@ class LocalSoftEtherBackend:
             f"/ETHERIP:{yn(etherip)} /PSK:{psk_arg} /DEFAULTHUB:{hub}",
             hub=False,
         )
+        self._cmd("Flush", hub=False)
 
     # ------------------------------------------------------------------ #
     # Clone servers (OpenVPN on UDP, MS-SSTP on TCP/443)
@@ -420,9 +421,11 @@ class LocalSoftEtherBackend:
             f"/PORTS:{','.join(str(p) for p in clean)}",
             hub=False,
         )
+        self._cmd("Flush", hub=False)
 
     def sstp_clone_set(self, *, enabled: bool) -> None:
         self._cmd(f"SstpEnable {'yes' if enabled else 'no'}", hub=False)
+        self._cmd("Flush", hub=False)
 
     def listener_delete(self, port: int) -> bool:
         """Remove one generic TCP listener without masking real vpncmd errors.
@@ -447,6 +450,7 @@ class LocalSoftEtherBackend:
             )):
                 return False
             raise
+        self._cmd("Flush", hub=False)
         return True
 
     def hub_list(self) -> list[str]:

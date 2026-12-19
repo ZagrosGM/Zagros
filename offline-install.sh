@@ -182,6 +182,9 @@ EOF
 
 ensure_default_env() {
   mkdir -p "${CONFIG_DIR}" "${DATA_DIR}"
+  if [[ ! -f "${ENV_FILE}" && -f "${SOURCE_BUNDLE}/_internal/.env.example" ]]; then
+    cp "${SOURCE_BUNDLE}/_internal/.env.example" "${ENV_FILE}"
+  fi
   touch "${ENV_FILE}"
   chmod 600 "${ENV_FILE}"
 
@@ -214,6 +217,12 @@ install_binary() {
     mkdir -p "${INSTALL_DIR}/accel-ppp/1.14.0"
     cp -a "${BIN_DIR}/accel-ppp/." "${INSTALL_DIR}/accel-ppp/1.14.0/"
     chmod +x "${INSTALL_DIR}/accel-ppp/1.14.0/sbin/accel-pppd" 2>/dev/null || true
+  fi
+
+  # Ensure relative template path `app/templates` resolves from WorkingDirectory
+  if [[ -d "${BIN_DIR}/_internal/app/templates" ]]; then
+    mkdir -p "${DATA_DIR}/app"
+    ln -sfn "${BIN_DIR}/_internal/app/templates" "${DATA_DIR}/app/templates"
   fi
 
   log_ok "Binary installed successfully."

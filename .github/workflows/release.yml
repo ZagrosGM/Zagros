@@ -221,6 +221,7 @@ jobs:
       - name: Download binary artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: zagros-linux-*
           path: release-assets
           merge-multiple: true
 

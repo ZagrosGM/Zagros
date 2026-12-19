@@ -188,9 +188,10 @@ ensure_default_env() {
   touch "${ENV_FILE}"
   chmod 600 "${ENV_FILE}"
 
-  grep -qE "^UVICORN_HOST=" "${ENV_FILE}" || set_env_kv "UVICORN_HOST" "0.0.0.0"
-  grep -qE "^UVICORN_PORT=" "${ENV_FILE}" || set_env_kv "UVICORN_PORT" "8000"
-  grep -qE "^SECRET_KEY=" "${ENV_FILE}"   || set_env_kv "SECRET_KEY" "$(gen_secret 48)"
+  grep -qE "^UVICORN_HOST=" "${ENV_FILE}"       || set_env_kv "UVICORN_HOST" "0.0.0.0"
+  grep -qE "^UVICORN_PORT=" "${ENV_FILE}"       || set_env_kv "UVICORN_PORT" "8000"
+  grep -qE "^SECRET_KEY=" "${ENV_FILE}"         || set_env_kv "SECRET_KEY" "$(gen_secret 48)"
+  grep -qE "^ZAGROS_SECRET_KEY=" "${ENV_FILE}"  || set_env_kv "ZAGROS_SECRET_KEY" "$(gen_secret 48)"
 }
 
 install_binary() {

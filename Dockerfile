@@ -109,27 +109,14 @@ LABEL org.opencontainers.image.title="Zagros" \
 # closure; provenance/licenses stay in the final image for audit.
 COPY vendor/ppp-clients/manifest.json /tmp/ppp-client-manifest.json
 RUN set -eux; \
-    ARCH="$(dpkg --print-architecture)"; \
     apt-get update; \
-    mkdir -p /tmp/ppp-client-debs /usr/share/doc/zagros; \
-    if [ "$ARCH" = "amd64" ]; then \
-      cd /tmp/ppp-client-debs; \
-      specs="$(python3 -c 'import json; d=json.load(open("/tmp/ppp-client-manifest.json")); print(" ".join(p["package"]+"="+p["version"] for p in d["packages"]))')"; \
-      apt-get download $specs; \
-      python3 -c 'import hashlib,json,pathlib; d=json.load(open("/tmp/ppp-client-manifest.json")); root=pathlib.Path("/tmp/ppp-client-debs"); [(lambda f,p: (_ for _ in ()).throw(SystemExit(f"sha256 mismatch: {f.name}")) if hashlib.sha256(f.read_bytes()).hexdigest()!=p["sha256"] else None)(root/p["filename"],p) for p in d["packages"]]'; \
-      apt-get install -y --no-install-recommends \
-         iptables nftables iproute2 conntrack openvpn wireguard-tools procps busybox-static \
-         openssh-client openssh-server certbot libpcre2-8-0 ca-certificates \
-         libncurses6 \
-         /tmp/ppp-client-debs/*.deb; \
-      cp /tmp/ppp-client-manifest.json /usr/share/doc/zagros/ppp-client-manifest.json; \
-    else \
-      apt-get install -y --no-install-recommends \
-         iptables nftables iproute2 conntrack openvpn wireguard-tools procps busybox-static \
-         openssh-client openssh-server certbot libpcre2-8-0 ca-certificates \
-         libncurses6 \
-         ppp xl2tpd sstp-client pptp-linux strongswan-charon strongswan-swanctl; \
-    fi; \
+    mkdir -p /usr/share/doc/zagros; \
+    apt-get install -y --no-install-recommends \
+       iptables nftables iproute2 conntrack openvpn wireguard-tools procps busybox-static \
+       openssh-client openssh-server certbot libpcre2-8-0 ca-certificates \
+       libncurses6 \
+       ppp xl2tpd sstp-client pptp-linux strongswan-charon strongswan-swanctl; \
+    cp /tmp/ppp-client-manifest.json /usr/share/doc/zagros/ppp-client-manifest.json; \
     test -x /usr/sbin/pppd; test -x /usr/sbin/xl2tpd; \
     test -x /usr/sbin/sstpc; \
     test -x /usr/sbin/pptp; \

@@ -77,14 +77,22 @@ def run_migrations() -> None:
     else:
         logger.warning("alembic.ini or app/persistence/alembic not found; skipping migration.")
 
-    # 3. Merge legacy DB if present (matches Dockerfile CMD)
-    try:
-        import runpy
-        runpy.run_module("app.dbmerge", run_name="__main__")
-    except SystemExit:
-        pass
-    except Exception as exc:
-        logger.warning("app.dbmerge failed: %s", exc)
+    # 3. Also run legacy Alembic migrations on SQLALCHEMY_DATABASE_URL if distinct
+    legacy_loc = os.path.join(BUNDLE_DIR, "app", "db", "migrations")
+    if os.path.isfile(ini_path) and os.path.isdir(legacy_loc):
+        try:
+            from alembic import command
+            from alembic.config import Config
+            from config import SQLALCHEMY_DATABASE_URL, ZAGROS_DATABASE_URL
+
+            if SQLALCHEMY_DATABASE_URL != ZAGROS_DATABASE_URL:
+                legacy_cfg = Config(ini_path)
+                legacy_cfg.set_main_option("script_location", legacy_loc)
+                legacy_cfg.set_main_option("sqlalchemy.url", SQLALCHEMY_DATABASE_URL)
+                command.upgrade(legacy_cfg, "head")
+                logger.info("Legacy DB migrations applied (app/db/migrations -> head).")
+        except Exception as exc:
+            logger.warning("Legacy DB migration failed: %s", exc)
 
 
 from main import app, logger, validate_cert_and_key, _warn_plain_http  # noqa: E402

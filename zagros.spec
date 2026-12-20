@@ -93,6 +93,8 @@ hiddenimports += collect_submodules("uvicorn")
 hiddenimports += collect_submodules("alembic")
 hiddenimports += collect_submodules("passlib")
 hiddenimports += collect_submodules("bcrypt")
+hiddenimports += collect_submodules("grpc")
+hiddenimports += collect_submodules("google.protobuf")
 hiddenimports += collect_submodules("sqlalchemy.dialects")
 
 a = Analysis(

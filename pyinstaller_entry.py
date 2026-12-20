@@ -48,6 +48,13 @@ if len(sys.argv) > 1 and sys.argv[1] == "cli":
 def run_migrations() -> None:
     """Ensure database schema is created/upgraded before serving traffic."""
     logger = logging.getLogger("zagros.migrations")
+    try:
+        from app.db import Base, engine
+        import app.models  # noqa: F401
+        Base.metadata.create_all(bind=engine)
+        logger.info("Database schema verified (create_all).")
+    except Exception as exc:
+        logger.warning("Base.metadata.create_all failed: %s", exc)
     ini_path = os.path.join(BUNDLE_DIR, "alembic.ini")
     script_loc = os.path.join(BUNDLE_DIR, "app", "db", "migrations")
     if not os.path.isfile(ini_path) or not os.path.isdir(script_loc):
@@ -65,13 +72,6 @@ def run_migrations() -> None:
         logger.info("Database migrations applied (head).")
     except Exception as exc:
         logger.warning("Automatic database migration failed: %s", exc)
-    try:
-        from app.db import Base, engine
-        import app.models  # noqa: F401
-        Base.metadata.create_all(bind=engine)
-        logger.info("Database schema verified (create_all).")
-    except Exception as exc:
-        logger.warning("Base.metadata.create_all failed: %s", exc)
 
 
 from main import app, logger, validate_cert_and_key, _warn_plain_http  # noqa: E402

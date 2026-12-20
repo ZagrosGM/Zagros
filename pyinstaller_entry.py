@@ -49,10 +49,16 @@ def run_migrations() -> None:
     """Ensure database schema is created/upgraded before serving traffic."""
     logger = logging.getLogger("zagros.migrations")
     try:
-        from app.db import Base, engine
+        from app.db import Base, engine, GetDB
+        from app.db.models import JWT
         import app.models  # noqa: F401
+        import secrets
         Base.metadata.create_all(bind=engine)
-        logger.info("Database schema verified (create_all).")
+        with GetDB() as db:
+            if db.query(JWT).first() is None:
+                db.add(JWT(secret_key=secrets.token_hex(32)))
+                db.commit()
+        logger.info("Database schema verified (create_all + JWT seed).")
     except Exception as exc:
         logger.warning("Base.metadata.create_all failed: %s", exc)
     ini_path = os.path.join(BUNDLE_DIR, "alembic.ini")

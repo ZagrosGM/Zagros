@@ -58,7 +58,26 @@ def run_migrations() -> None:
     except Exception as exc:
         logger.warning("app.bootwait failed: %s", exc)
 
-    # 2. Merge legacy DB if present (matches Dockerfile CMD)
+    # 2. Run Alembic upgrade head using app/persistence/alembic on ZAGROS_DATABASE_URL
+    ini_path = os.path.join(BUNDLE_DIR, "alembic.ini")
+    platform_loc = os.path.join(BUNDLE_DIR, "app", "persistence", "alembic")
+    if os.path.isfile(ini_path) and os.path.isdir(platform_loc):
+        try:
+            from alembic import command
+            from alembic.config import Config
+            from config import ZAGROS_DATABASE_URL
+
+            platform_cfg = Config(ini_path)
+            platform_cfg.set_main_option("script_location", platform_loc)
+            platform_cfg.set_main_option("sqlalchemy.url", ZAGROS_DATABASE_URL)
+            command.upgrade(platform_cfg, "head")
+            logger.info("Platform DB migrations applied (app/persistence/alembic -> head).")
+        except Exception as exc:
+            logger.warning("Platform DB migration failed: %s", exc)
+    else:
+        logger.warning("alembic.ini or app/persistence/alembic not found; skipping migration.")
+
+    # 3. Merge legacy DB if present (matches Dockerfile CMD)
     try:
         import runpy
         runpy.run_module("app.dbmerge", run_name="__main__")
@@ -66,36 +85,6 @@ def run_migrations() -> None:
         pass
     except Exception as exc:
         logger.warning("app.dbmerge failed: %s", exc)
-
-    # 3. Run BOTH Alembic migration trees against their respective URLs
-    ini_path = os.path.join(BUNDLE_DIR, "alembic.ini")
-    if not os.path.isfile(ini_path):
-        logger.warning("alembic.ini not found; skipping migration.")
-        return
-    try:
-        from alembic import command
-        from alembic.config import Config
-        from config import SQLALCHEMY_DATABASE_URL, ZAGROS_DATABASE_URL
-
-        # Legacy panel DB (admins.hashed_password, users, jwt, system, ...)
-        legacy_loc = os.path.join(BUNDLE_DIR, "app", "db", "migrations")
-        if os.path.isdir(legacy_loc):
-            legacy_cfg = Config(ini_path)
-            legacy_cfg.set_main_option("script_location", legacy_loc)
-            legacy_cfg.set_main_option("sqlalchemy.url", SQLALCHEMY_DATABASE_URL)
-            command.upgrade(legacy_cfg, "head")
-            logger.info("Legacy DB migrations applied (app/db/migrations -> head).")
-
-        # Zagros platform DB (admins.password_hash, cores, app_builds, audit_logs, ...)
-        platform_loc = os.path.join(BUNDLE_DIR, "app", "persistence", "alembic")
-        if os.path.isdir(platform_loc):
-            platform_cfg = Config(ini_path)
-            platform_cfg.set_main_option("script_location", platform_loc)
-            platform_cfg.set_main_option("sqlalchemy.url", ZAGROS_DATABASE_URL)
-            command.upgrade(platform_cfg, "head")
-            logger.info("Platform DB migrations applied (app/persistence/alembic -> head).")
-    except Exception as exc:
-        logger.warning("Automatic database migration failed: %s", exc)
 
 
 from main import app, logger, validate_cert_and_key, _warn_plain_http  # noqa: E402

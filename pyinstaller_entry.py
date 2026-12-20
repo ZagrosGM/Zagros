@@ -46,34 +46,32 @@ if len(sys.argv) > 1 and sys.argv[1] == "cli":
 
 
 def run_migrations() -> None:
-    """Ensure database schema is created/upgraded before serving traffic."""
+    """Run the EXACT same boot sequence as Docker: bootwait -> dbmerge -> alembic upgrade head (app/persistence/alembic)."""
     logger = logging.getLogger("zagros.migrations")
+
+    # 1. Wait for configured SQL server (MySQL/MariaDB/PostgreSQL; SQLite is a no-op)
     try:
-        from app.db import Base, engine, GetDB
-        from app.db.models import JWT, System
-        import app.models  # noqa: F401
-        import secrets
-        Base.metadata.create_all(bind=engine)
-        try:
-            from app.persistence.base import Base as PersistenceBase
-            import app.persistence.models  # noqa: F401
-            PersistenceBase.metadata.create_all(bind=engine)
-            logger.info("Persistence schema verified (create_all).")
-        except Exception as pexc:
-            logger.warning("PersistenceBase.metadata.create_all failed: %s", pexc)
-        with GetDB() as db:
-            if db.query(JWT).first() is None:
-                db.add(JWT(secret_key=secrets.token_hex(32)))
-            if db.query(System).first() is None:
-                db.add(System())
-            db.commit()
-        logger.info("Database schema verified (create_all + JWT/System seed).")
+        import runpy
+        runpy.run_module("app.bootwait", run_name="__main__")
+    except SystemExit:
+        pass
     except Exception as exc:
-        logger.warning("Base.metadata.create_all failed: %s", exc)
+        logger.warning("app.bootwait failed: %s", exc)
+
+    # 2. Merge legacy DB if present (matches Dockerfile CMD)
+    try:
+        import runpy
+        runpy.run_module("app.dbmerge", run_name="__main__")
+    except SystemExit:
+        pass
+    except Exception as exc:
+        logger.warning("app.dbmerge failed: %s", exc)
+
+    # 3. Run Alembic upgrade head using app/persistence/alembic (exact same as Docker)
     ini_path = os.path.join(BUNDLE_DIR, "alembic.ini")
-    script_loc = os.path.join(BUNDLE_DIR, "app", "db", "migrations")
+    script_loc = os.path.join(BUNDLE_DIR, "app", "persistence", "alembic")
     if not os.path.isfile(ini_path) or not os.path.isdir(script_loc):
-        logger.warning("alembic.ini or migrations directory not found; skipping auto-migration.")
+        logger.warning("alembic.ini or app/persistence/alembic not found; skipping migration.")
         return
     try:
         from alembic import command
@@ -84,7 +82,7 @@ def run_migrations() -> None:
         cfg.set_main_option("script_location", script_loc)
         cfg.set_main_option("sqlalchemy.url", SQLALCHEMY_DATABASE_URL)
         command.upgrade(cfg, "head")
-        logger.info("Database migrations applied (head).")
+        logger.info("Database migrations applied (app/persistence/alembic -> head).")
     except Exception as exc:
         logger.warning("Automatic database migration failed: %s", exc)
 

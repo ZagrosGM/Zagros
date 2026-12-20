@@ -16,6 +16,7 @@ datas = [
     ("cli", "cli"),
     ("app/dashboard/build", "app/dashboard/build"),
     ("app/cores/drivers", "app/cores/drivers"),
+    ("app/persistence/alembic", "app/persistence/alembic"),
     ("xray_api", "xray_api"),
 ]
 

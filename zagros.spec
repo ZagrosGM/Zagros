@@ -15,6 +15,7 @@ datas = [
     (".env.example", "."),
     ("cli", "cli"),
     ("app/dashboard/build", "app/dashboard/build"),
+    ("app/cores/drivers", "app/cores/drivers"),
     ("xray_api", "xray_api"),
 ]
 

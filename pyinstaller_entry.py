@@ -95,6 +95,8 @@ def run_migrations() -> None:
             logger.warning("Legacy DB migration failed: %s", exc)
 
 
+run_migrations()
+
 from main import app, logger, validate_cert_and_key, _warn_plain_http  # noqa: E402
 from app.platform.bindargs import BindArgsError, compute_bind_args  # noqa: E402
 from config import (  # noqa: E402
@@ -112,8 +114,6 @@ from config import (  # noqa: E402
 
 
 def main() -> None:
-    run_migrations()
-
     ca_type = UVICORN_SSL_CA_TYPE if UVICORN_SSL_CA_TYPE in ("public", "private") else "public"
 
     try:

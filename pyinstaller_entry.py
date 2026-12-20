@@ -54,6 +54,13 @@ def run_migrations() -> None:
         import app.models  # noqa: F401
         import secrets
         Base.metadata.create_all(bind=engine)
+        try:
+            from app.persistence.base import Base as PersistenceBase
+            import app.persistence.models  # noqa: F401
+            PersistenceBase.metadata.create_all(bind=engine)
+            logger.info("Persistence schema verified (create_all).")
+        except Exception as pexc:
+            logger.warning("PersistenceBase.metadata.create_all failed: %s", pexc)
         with GetDB() as db:
             if db.query(JWT).first() is None:
                 db.add(JWT(secret_key=secrets.token_hex(32)))

@@ -116,7 +116,8 @@ setup_database() {
       log_info "Configuring SQLite database..."
       mkdir -p "${DATA_DIR}"
       set_env_kv "SQLALCHEMY_DATABASE_URL" "sqlite:///${DATA_DIR}/db.sqlite3"
-      log_ok "SQLite configured at ${DATA_DIR}/db.sqlite3"
+      set_env_kv "ZAGROS_DATABASE_URL" "sqlite:///${DATA_DIR}/zagros.db"
+      log_ok "SQLite configured (legacy: ${DATA_DIR}/db.sqlite3, platform: ${DATA_DIR}/zagros.db)"
       ;;
     2)
       log_info "Installing and configuring MariaDB..."

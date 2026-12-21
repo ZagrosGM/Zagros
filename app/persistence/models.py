@@ -491,7 +491,6 @@ class IPActivityModel(Base):
 
     __tablename__ = "ip_activity"
     __table_args__ = (
-        Index("ix_ip_activity_last_seen", "last_seen"),
         Index("ix_ip_activity_user_last", "user_id", "last_seen"),
         Index("ix_ip_activity_core_last", "core_id", "last_seen"),
         Index("ix_ip_activity_node_last", "node_id", "last_seen"),

@@ -1,0 +1,287 @@
+#!/usr/bin/env bash
+# Root-only host action executor for Settings → Panel Network.
+# Native systemd port of zagros-scripts/zagros-host-agent (AGPL-3.0).
+# The panel writes a validated request in its data directory; this privileged
+# worker owns .env edits, service restart, health verification and rollback.
+set -euo pipefail
+
+ZAGROS_HOME="${ZAGROS_HOME:-/opt/zagros}"
+ZAGROS_DATA="${ZAGROS_DATA:-/var/lib/zagros}"
+ENV_FILE="${ENV_FILE:-$ZAGROS_HOME/.env}"
+PANEL_SERVICE="${ZAGROS_PANEL_SERVICE:-zagros}"
+PANEL_CLI="${ZAGROS_PANEL_CLI:-/usr/local/bin/zagros}"
+ACTION_DIR="${ACTION_DIR:-$ZAGROS_DATA/host-actions}"
+REQUEST="$ACTION_DIR/panel-network.request.json"
+RESULT="$ACTION_DIR/panel-network.result.json"
+LOCK="$ACTION_DIR/.apply.lock"
+
+mkdir -p "$ACTION_DIR"
+chmod 700 "$ACTION_DIR"
+
+# Advertise what this build can do. The panel checks this before offering a
+# restart (older agents simply do not have the file, which reads as "unknown").
+write_capabilities() {
+  local tmp="$ACTION_DIR/.agent-capabilities.part"
+  jq -n '{version:2, actions:["apply-network","restart-panel"]}' > "$tmp" 2>/dev/null || return 0
+  chmod 644 "$tmp"; mv "$tmp" "$ACTION_DIR/.agent-capabilities"
+}
+write_capabilities
+
+RESTART_REQUEST="$ACTION_DIR/panel-restart.request.json"
+RESTART_RESULT="$ACTION_DIR/panel-restart.result.json"
+
+exec 9>"$LOCK"
+flock -n 9 || exit 0
+[[ $EUID -eq 0 ]] || { echo "host agent must run as root" >&2; exit 1; }
+# Coordinate .env edits and panel restarts with native update/restore. Wait
+# rather than discarding a legitimate request while maintenance is active.
+exec 8>"$ZAGROS_HOME/.native-update.lock"
+flock -w 300 8 || { echo "native maintenance lock timed out" >&2; exit 1; }
+command -v jq >/dev/null
+command -v systemctl >/dev/null
+command -v curl >/dev/null
+command -v python3 >/dev/null
+
+# --- restart-panel ------------------------------------------------------- #
+# A restore replaces the databases underneath the running process; only the
+# host can recreate the container. Never touches .env or published ports.
+if [[ -s "$RESTART_REQUEST" ]]; then
+  r_version="$(jq -er '.version' "$RESTART_REQUEST" 2>/dev/null || echo 0)"
+  r_action="$(jq -er '.action' "$RESTART_REQUEST" 2>/dev/null || echo "")"
+  r_at="$(jq -er '.requested_at | select(type=="number" and .==floor and .>=0 and .<=2147483647)' "$RESTART_REQUEST" 2>/dev/null || echo 0)"
+  r_now="$(date +%s)"
+  r_op="$(jq -r '.operation_id // "restart"' "$RESTART_REQUEST" 2>/dev/null || echo restart)"
+  if [[ "$r_version" != 1 || "$r_action" != "restart-panel" ]]; then
+    rm -f "$RESTART_REQUEST"; exit 1
+  fi
+  # A stale file must not restart the panel every time the agent is triggered.
+  if (( r_at > r_now + 60 || r_now - r_at > 600 )); then
+    rm -f "$RESTART_REQUEST"; exit 0
+  fi
+  rm -f "$RESTART_REQUEST"
+  r_status=failed; r_message="could not restart the panel service"
+  if systemctl restart "$PANEL_SERVICE" >/dev/null 2>&1; then
+    for _ in $(seq 1 90); do
+      if systemctl is-active --quiet "$PANEL_SERVICE" && "$PANEL_CLI" health >/dev/null 2>&1; then
+        r_status=ok; r_message="panel service restarted and healthy"; break
+      fi
+      sleep 2
+    done
+  fi
+  jq -n --arg operation_id "$r_op" --arg status "$r_status" --arg message "$r_message" \
+    '{operation_id:$operation_id,status:$status,message:$message,completed_at:(now|floor)}' \
+    > "$RESTART_RESULT.part"
+  chmod 600 "$RESTART_RESULT.part"; mv "$RESTART_RESULT.part" "$RESTART_RESULT"
+  exit 0
+fi
+
+[[ -s "$REQUEST" ]] || exit 0
+
+operation="$(jq -er '.operation_id | select(type=="string" and test("^[0-9a-f]{32,128}$"))' "$REQUEST")"
+version="$(jq -er '.version' "$REQUEST")"
+[[ "$version" == 1 ]] || exit 1
+requested="$(jq -er '.requested_at | select(type=="number" and .==floor and .>=0 and .<=2147483647)' "$REQUEST")"
+now="$(date +%s)"
+(( requested <= now + 60 && now - requested <= 600 )) || exit 1
+
+port="$(jq -er '.settings.port | select(type=="number" and .==floor and .>=1 and .<=65535)' "$REQUEST")"
+bind="$(jq -er '.settings.bind_address | select(type=="string" and length>0)' "$REQUEST")"
+scheme="$(jq -er '.settings.scheme | select(.=="http" or .=="https")' "$REQUEST")"
+domain="$(jq -r '.settings.domain // ""' "$REQUEST")"
+cert_id="$(jq -r '.settings.tls_certificate_id // ""' "$REQUEST")"
+trusted="$(jq -r '(.settings.trusted_proxies // []) | join(",")' "$REQUEST")"
+hsts="$(jq -er '(.settings.hsts // false) | select(type=="boolean") | tostring' "$REQUEST")"
+redirect="$(jq -er '(.settings.redirect_http_to_https // false) | select(type=="boolean") | tostring' "$REQUEST")"
+if [[ "$scheme" == http && ( "$hsts" == true || "$redirect" == true ) ]]; then
+  echo 'HSTS and HTTP redirect require HTTPS' >&2; exit 1
+fi
+
+# Reject shell/control characters even though values are never eval'd.
+for value in "$bind" "$scheme" "$domain" "$cert_id" "$trusted"; do
+  [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || exit 1
+done
+python3 - "$bind" "$domain" "$trusted" <<'PY'
+import ipaddress,re,sys
+ipaddress.ip_address(sys.argv[1])
+d=sys.argv[2]
+if d and not re.fullmatch(r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?",d):
+    raise SystemExit(1)
+for proxy in filter(None, sys.argv[3].split(',')):
+    ipaddress.ip_network(proxy, strict=False)
+PY
+
+cert="" key=""
+if [[ "$scheme" == https ]]; then
+  [[ -n "$cert_id" ]] || { echo "HTTPS requires a selected certificate" >&2; exit 1; }
+  cert="$(python3 - "$ZAGROS_DATA" "$cert_id" <<'PYCERT'
+from pathlib import Path
+import sys
+root = (Path(sys.argv[1]) / 'certs').resolve()
+identifier = sys.argv[2]
+candidate = (Path(sys.argv[1]) / identifier) if '/' in identifier else (root / identifier / 'fullchain.pem')
+resolved = candidate.resolve(strict=True)
+if resolved.name != 'fullchain.pem' or root not in resolved.parents:
+    raise SystemExit('certificate path outside managed directory')
+print(resolved)
+PYCERT
+)"
+  key="$(dirname "$cert")/key.pem"
+  [[ -r "$cert" && -r "$key" ]] || { echo "certificate pair not found" >&2; exit 1; }
+  openssl x509 -in "$cert" -noout -checkend 0 >/dev/null
+  cert_pub="$(openssl x509 -in "$cert" -pubkey -noout | openssl pkey -pubin -outform der | sha256sum | cut -d' ' -f1)"
+  key_pub="$(openssl pkey -in "$key" -pubout -outform der | sha256sum | cut -d' ' -f1)"
+  [[ "$cert_pub" == "$key_pub" ]] || { echo "certificate/key mismatch" >&2; exit 1; }
+  # A successful restart with a certificate for another hostname is not a
+  # successful Apply: the browser would reject the new URL before redirect.
+  if [[ -n "$domain" ]]; then
+    openssl x509 -in "$cert" -noout -checkhost "$domain" >/dev/null \
+      || { echo "certificate does not cover panel domain" >&2; exit 1; }
+  elif [[ "$bind" != "0.0.0.0" && "$bind" != "::" ]]; then
+    openssl x509 -in "$cert" -noout -checkip "$bind" >/dev/null \
+      || { echo "certificate does not cover panel bind address" >&2; exit 1; }
+  fi
+fi
+
+backup="$ACTION_DIR/.env.before.$operation"
+cp -a "$ENV_FILE" "$backup"
+chmod 600 "$backup"
+
+set_env() {
+  local key="$1" value="$2"
+  python3 - "$ENV_FILE" "$key" "$value" <<'PY'
+from pathlib import Path
+import sys
+p=Path(sys.argv[1]);key=sys.argv[2];value=sys.argv[3]
+lines=p.read_text().splitlines();out=[];done=False
+for line in lines:
+    if line.startswith(key+'=') or line.startswith('# '+key+'=') or line.startswith('#'+key+'='):
+        if not done: out.append(f'{key}={value}');done=True
+    else: out.append(line)
+if not done: out.append(f'{key}={value}')
+tmp=p.with_suffix('.agent-part');tmp.write_text('\n'.join(out)+'\n');tmp.chmod(0o600);tmp.replace(p)
+PY
+}
+
+write_result() {
+  local status="$1" rolled="$2" message="$3" url="$4"
+  jq -n --arg operation_id "$operation" --arg status "$status" \
+    --argjson rolled_back "$rolled" --arg message "$message" --arg public_url "$url" \
+    '{operation_id:$operation_id,status:$status,rolled_back:$rolled_back,message:$message,public_url:$public_url,completed_at:(now|floor)}' \
+    > "$RESULT.part"
+  chmod 600 "$RESULT.part"; mv "$RESULT.part" "$RESULT"
+}
+
+public_host="${domain:-$bind}"
+if [[ -z "$domain" && ( "$public_host" == "0.0.0.0" || "$public_host" == "::" ) ]]; then
+  public_host="127.0.0.1"
+fi
+[[ "$public_host" == *:* ]] && public_host="[$public_host]"
+default_port=80; [[ "$scheme" == https ]] && default_port=443
+suffix=":$port"; [[ "$port" == "$default_port" ]] && suffix=""
+public_url="$scheme://$public_host$suffix"
+public_base=""; [[ -n "$domain" ]] && public_base="$public_url"
+probe_bind="$bind"
+[[ "$probe_bind" == "0.0.0.0" ]] && probe_bind="127.0.0.1"
+[[ "$probe_bind" == "::" ]] && probe_bind="::1"
+probe_address="$probe_bind"
+[[ "$probe_address" == *:* ]] && probe_address="[$probe_address]"
+
+# Authoritative host-side TOCTOU guard. The API performs the same ownership
+# preflight, but a listener can appear between submit and this root worker.
+# Never rewrite .env or restart the panel when the destination is already owned.
+if ! command -v ss >/dev/null; then
+  write_result failed false "cannot inspect TCP listener ownership (ss/iproute2 missing); no changes applied" "$public_url"
+  rm -f "$REQUEST" "$backup"
+  exit 2
+fi
+listener="$(ss -H -ltnp "sport = :$port" 2>/dev/null || true)"
+if [[ -n "$listener" ]]; then
+  # Permit an existing listener only when every owner PID is the panel's
+  # actual systemd MainPID. A process name can be spoofed or truncated.
+  current_port="$(sed -nE "s/^[[:space:]]*UVICORN_PORT[[:space:]]*=[[:space:]]*['\"]?([0-9]+).*/\\1/p" "$ENV_FILE" | tail -1)"
+  main_pid="$(systemctl show "$PANEL_SERVICE" -p MainPID --value 2>/dev/null || true)"
+  if [[ "$port" != "${current_port:-}" ]] || ! python3 - "$main_pid" "$listener" <<'PYPID'
+import re,sys
+main=sys.argv[1]
+pids=re.findall(r'\bpid=(\d+)',sys.argv[2])
+raise SystemExit(0 if main.isdigit() and main != '0' and pids and set(pids)=={main} else 1)
+PYPID
+  then
+    owner="host listener"
+    [[ "$listener" == *'vpnserver'* ]] && owner="SoftEther VPN Server"
+    [[ "$port" == 443 && "$listener" == *'vpnserver'* ]] && owner="SoftEther SSTP"
+    message="Port $port is already owned by $owner. Choose another panel port or move the conflicting listener. No changes applied."
+    write_result failed false "$message" "$public_url"
+    rm -f "$REQUEST" "$backup"
+    exit 2
+  fi
+fi
+
+apply_values() {
+  set_env DOMAIN "$domain"
+  set_env PANEL_BASE_URL "$public_base"
+  set_env APP_BASE_URL "$public_base"
+  set_env UVICORN_HOST "$bind"
+  set_env UVICORN_PORT "$port"
+  set_env TRUSTED_PROXIES "$trusted"
+  set_env ZAGROS_HSTS "$hsts"
+  set_env ZAGROS_REDIRECT_HTTP_TO_HTTPS "$redirect"
+  if [[ "$scheme" == https ]]; then
+    set_env TLS_MODE on
+    set_env UVICORN_SSL_CERTFILE "$cert"
+    set_env UVICORN_SSL_KEYFILE "$key"
+    set_env UVICORN_SSL_CA_TYPE private
+  else
+    set_env TLS_MODE off
+    set_env UVICORN_SSL_CERTFILE ""
+    set_env UVICORN_SSL_KEYFILE ""
+  fi
+}
+
+cd "$ZAGROS_HOME"
+apply_values
+if systemctl restart "$PANEL_SERVICE" >/dev/null 2>&1; then
+  healthy=0
+  for _ in $(seq 1 90); do
+    if systemctl is-active --quiet "$PANEL_SERVICE"; then healthy=1; break; fi
+    sleep 2
+  done
+  if (( healthy )); then
+    # systemd can report active before Uvicorn binds; retry the HTTP/TLS probe.
+    probe=0
+    for _ in $(seq 1 30); do
+      if [[ "$scheme" == https ]]; then
+        # Verify the managed certificate and hostname without disabling TLS.
+        probe_name="${domain:-$bind}"
+        if [[ "$probe_name" != "0.0.0.0" && "$probe_name" != "::" ]]; then
+          probe_host="$probe_name"
+          [[ "$probe_host" == *:* ]] && probe_host="[$probe_host]"
+          if curl --noproxy '*' -fsS --max-time 3 --cacert "$cert" \
+            --resolve "$probe_host:$port:$probe_address" \
+            "https://$probe_host:$port/dashboard/" -o /dev/null; then probe=1; break; fi
+        fi
+      elif curl --noproxy '*' -fsS --max-time 3 "http://$probe_address:$port/dashboard/" -o /dev/null; then
+        probe=1; break
+      fi
+      sleep 1
+    done
+    if (( probe )); then
+      write_result success false "panel network configuration applied and health-checked" "$public_url"
+      rm -f "$REQUEST" "$backup"
+      exit 0
+    fi
+  fi
+fi
+
+cp -a "$backup" "$ENV_FILE"
+chmod 600 "$ENV_FILE"
+systemctl restart "$PANEL_SERVICE" >/dev/null 2>&1 || true
+rolled=0
+for _ in $(seq 1 90); do
+  if systemctl is-active --quiet "$PANEL_SERVICE"; then rolled=1; break; fi
+  sleep 2
+done
+write_result failed true "apply failed; previous .env restored" "$public_url"
+rm -f "$REQUEST" "$backup"
+(( rolled )) || exit 1
+exit 2

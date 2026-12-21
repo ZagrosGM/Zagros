@@ -126,7 +126,14 @@ async def _db_check_payload(rt) -> dict:
         from alembic.runtime.migration import MigrationContext
         from alembic.script import ScriptDirectory
 
-        cfg = Config(os.environ.get("ZAGROS_ALEMBIC_INI", "alembic.ini"))
+        # A frozen binary runs from /var/lib/zagros; migrations are bundled
+        # under _MEIPASS, not in the service working directory.
+        if getattr(sys, "frozen", False) and not os.environ.get("ZAGROS_ALEMBIC_INI"):
+            root = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
+            cfg = Config(os.path.join(root, "alembic.ini"))
+            cfg.set_main_option("script_location", os.path.join(root, "app", "persistence", "alembic"))
+        else:
+            cfg = Config(os.environ.get("ZAGROS_ALEMBIC_INI", "alembic.ini"))
         heads = set(ScriptDirectory.from_config(cfg).get_heads())
         engine = rt.session_factory.kw["bind"]
         with engine.connect() as conn:

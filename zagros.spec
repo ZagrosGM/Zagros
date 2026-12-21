@@ -17,6 +17,7 @@ datas = [
     ("app/dashboard/build", "app/dashboard/build"),
     ("app/cores/drivers", "app/cores/drivers"),
     ("app/jobs", "app/jobs"),
+    ("native-agent", "native-agent"),
     ("app/persistence/alembic", "app/persistence/alembic"),
     ("xray_api", "xray_api"),
 ]
@@ -85,7 +86,16 @@ hiddenimports = [
 ]
 
 # Dynamically collect all Zagros app submodules (including app.cores.drivers.*)
-hiddenimports += collect_submodules("app")
+# Collect application modules by path rather than importing the app while
+# executing the spec. The latter can fail in isolated PyInstaller analysis
+# and silently omit modules referenced only from Alembic revision files.
+from pathlib import Path
+for source in Path("app").rglob("*.py"):
+    relative = source.with_suffix("")
+    if source.name == "__init__.py":
+        relative = relative.parent
+    if all(part.isidentifier() for part in relative.parts):
+        hiddenimports.append(".".join(relative.parts))
 hiddenimports += collect_submodules("cli")
 hiddenimports += collect_submodules("typer")
 hiddenimports += collect_submodules("rich")

@@ -45,6 +45,8 @@ pillow_heif<2,>=0.16.0
 # Zagros deployment databases (installer-supported engine URLs)
 PyMySQL>=1.1
 psycopg[binary]>=3.1
+# Compatibility with existing native installations using postgresql+psycopg2.
+psycopg2-binary>=2.9
 # White-label build system: RQ dispatch + Redis transport/live logs (panel
 # boots without a running Redis; only dispatch and live logs 503 then)
 rq>=2.0

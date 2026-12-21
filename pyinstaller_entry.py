@@ -8,6 +8,16 @@ Supports:
 import logging
 import os
 import sys
+import locale
+
+# A frozen interpreter may inherit the POSIX/C locale (e.g. from systemd).
+# Alembic and logging read UTF-8 configuration files through locale encoding.
+# Prefer the universally available Debian/Ubuntu UTF-8 locale in that case.
+if locale.getencoding().lower() in ("ascii", "ansi_x3.4-1968", "us-ascii"):
+    try:
+        locale.setlocale(locale.LC_CTYPE, "C.UTF-8")
+    except locale.Error:
+        pass
 
 import uvicorn
 
@@ -24,6 +34,66 @@ if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-v"):
     from app import __version__
     print(__version__)
     raise SystemExit(0)
+
+# Management bridge used by the native systemd CLI. It must run before
+# migrations/server startup, just like `python -m app.platform.hostctl` in Docker.
+if len(sys.argv) > 1 and sys.argv[1] == "hostctl":
+    from app.platform.hostctl import main as hostctl_main
+    raise SystemExit(hostctl_main(sys.argv[2:]))
+
+
+# dbmerge must run in a separate interpreter like Docker's boot pipeline.
+# It imports legacy models before writing the merge marker; keeping those
+# imports cached in the migration/server process would route it to stale DBs.
+if len(sys.argv) > 1 and sys.argv[1] == "--native-dbmerge":
+    from app.dbmerge import main as merge_databases
+    raise SystemExit(merge_databases())
+
+
+# Native updater feature probe is safe even when the panel is running.
+if len(sys.argv) > 1 and sys.argv[1] == "--native-update-capabilities":
+    print("sqlite-snapshot-v1 migrate-v1 cli-export-v1")
+    raise SystemExit(0)
+
+if len(sys.argv) > 1 and sys.argv[1] == "--native-check-db":
+    from config import SQLALCHEMY_DATABASE_URL, ZAGROS_DATABASE_URL
+    from app.platform.native_update import check_databases
+    check_databases([ZAGROS_DATABASE_URL, SQLALCHEMY_DATABASE_URL])
+    raise SystemExit(0)
+
+if len(sys.argv) > 1 and sys.argv[1] in ("--native-backup-db", "--native-restore-db"):
+    if len(sys.argv) != 3:
+        raise SystemExit("Expected a snapshot directory")
+    from config import SQLALCHEMY_DATABASE_URL, ZAGROS_DATABASE_URL
+    from app.platform.native_update import backup_databases, restore_databases
+    operation = backup_databases if sys.argv[1] == "--native-backup-db" else restore_databases
+    operation(sys.argv[2], [ZAGROS_DATABASE_URL, SQLALCHEMY_DATABASE_URL])
+    raise SystemExit(0)
+
+
+if len(sys.argv) > 1 and sys.argv[1] in (
+    "--native-create-backup", "--native-validate-backup", "--native-restore-backup"
+):
+    action = sys.argv[1]
+    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and
+                                      (action != "--native-create-backup" or sys.argv[3] != "--logs")):
+        raise SystemExit("Expected an archive path and optional --logs for backup")
+    from config import SQLALCHEMY_DATABASE_URL, ZAGROS_DATABASE_URL
+    from app.platform import native_backup, native_update
+    urls = [ZAGROS_DATABASE_URL, SQLALCHEMY_DATABASE_URL]
+    data_dir = "/var/lib/zagros"
+    env_file = os.environ.get("ZAGROS_ENV_FILE", "/opt/zagros/.env")
+    if action == "--native-create-backup":
+        print(native_backup.create_backup(sys.argv[2], data_dir, env_file, urls,
+                                          native_update, len(sys.argv) == 4))
+    elif action == "--native-validate-backup":
+        native_backup.validate_backup(sys.argv[2], data_dir, urls, native_update)
+        print("Backup validated")
+    else:
+        native_backup.restore_backup(sys.argv[2], data_dir, env_file, urls, native_update)
+        print("Backup restored")
+    raise SystemExit(0)
+
 
 # Real CLI passthrough: `zagros cli ...`
 if len(sys.argv) > 1 and sys.argv[1] == "cli":
@@ -45,7 +115,7 @@ if len(sys.argv) > 1 and sys.argv[1] == "cli":
         raise SystemExit(0)
 
 
-def run_migrations() -> None:
+def run_migrations(strict: bool = False) -> None:
     """Run the EXACT same boot sequence as Docker: bootwait -> dbmerge -> alembic upgrade head (app/persistence/alembic)."""
     logger = logging.getLogger("zagros.migrations")
 
@@ -53,12 +123,46 @@ def run_migrations() -> None:
     try:
         import runpy
         runpy.run_module("app.bootwait", run_name="__main__")
-    except SystemExit:
-        pass
+    except SystemExit as exc:
+        if strict and exc.code not in (0, None):
+            raise
     except Exception as exc:
+        if strict:
+            raise
         logger.warning("app.bootwait failed: %s", exc)
 
-    # 2. Run Alembic upgrade head using app/persistence/alembic on ZAGROS_DATABASE_URL
+    # Docker serializes dbmerge and Alembic together. The native lock lives in
+    # the persistent data directory so every panel/CLI invocation shares it.
+    import fcntl
+    from contextlib import contextmanager
+
+    @contextmanager
+    def migration_lock():
+        path = os.environ.get("ZAGROS_MIGRATION_LOCK", "/var/lib/zagros/.zagros-migrate.lock")
+        with open(path, "a", encoding="utf-8") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    with migration_lock():
+        # Run dbmerge in a fresh process; model/engine caches it initializes
+        # must never be reused after the marker changes.
+        import subprocess
+        command = ([sys.executable] if getattr(sys, "frozen", False)
+                   else [sys.executable, os.path.abspath(__file__)])
+        try:
+            subprocess.run(command + ["--native-dbmerge"], check=True)
+        except Exception as exc:
+            if strict:
+                raise
+            logger.warning("app.dbmerge failed; continuing on existing layout: %s", exc)
+        _run_alembic(strict, logger)
+
+
+def _run_alembic(strict: bool, logger: logging.Logger) -> None:
+    # Run Alembic upgrade head using app/persistence/alembic on ZAGROS_DATABASE_URL
     ini_path = os.path.join(BUNDLE_DIR, "alembic.ini")
     platform_loc = os.path.join(BUNDLE_DIR, "app", "persistence", "alembic")
     if os.path.isfile(ini_path) and os.path.isdir(platform_loc):
@@ -73,27 +177,22 @@ def run_migrations() -> None:
             command.upgrade(platform_cfg, "head")
             logger.info("Platform DB migrations applied (app/persistence/alembic -> head).")
         except Exception as exc:
+            if strict:
+                raise
             logger.warning("Platform DB migration failed: %s", exc)
     else:
+        if strict:
+            raise RuntimeError("alembic.ini or platform migrations not found")
         logger.warning("alembic.ini or app/persistence/alembic not found; skipping migration.")
 
-    # 3. Also run legacy Alembic migrations on SQLALCHEMY_DATABASE_URL if distinct
-    legacy_loc = os.path.join(BUNDLE_DIR, "app", "db", "migrations")
-    if os.path.isfile(ini_path) and os.path.isdir(legacy_loc):
-        try:
-            from alembic import command
-            from alembic.config import Config
-            from config import SQLALCHEMY_DATABASE_URL, ZAGROS_DATABASE_URL
+    # Docker runs only the platform Alembic tree. The platform revisions
+    # provision/migrate legacy models as needed; running the historical legacy
+    # tree here would recreate a retired separate DB after dbmerge.
 
-            if SQLALCHEMY_DATABASE_URL != ZAGROS_DATABASE_URL:
-                legacy_cfg = Config(ini_path)
-                legacy_cfg.set_main_option("script_location", legacy_loc)
-                legacy_cfg.set_main_option("sqlalchemy.url", SQLALCHEMY_DATABASE_URL)
-                command.upgrade(legacy_cfg, "head")
-                logger.info("Legacy DB migrations applied (app/db/migrations -> head).")
-        except Exception as exc:
-            logger.warning("Legacy DB migration failed: %s", exc)
 
+if len(sys.argv) > 1 and sys.argv[1] == "--native-migrate":
+    run_migrations(strict=True)
+    raise SystemExit(0)
 
 run_migrations()
 

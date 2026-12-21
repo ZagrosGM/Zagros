@@ -28,6 +28,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pytest pytest-asyncio
 
+      - name: Run native installer and host-agent regression tests
+        run: |
+          bash -n offline-install.sh
+          bash -n native-agent/zagros-native-host-agent
+          python -m pytest tests/offline -q
+
       - name: Fetch the test suite from zagros-devkit
         id: devkit
         env:
@@ -184,8 +190,12 @@ jobs:
           pyinstaller --clean --noconfirm zagros.spec
           cp -a /tmp/accel-bundle dist/zagros/accel-ppp
 
+      - name: Smoke test frozen migrations and hostctl
+        run: tests/offline/frozen-smoke.sh dist/zagros/zagros
+
       - name: Package tarball with offline-install.sh
         run: |
+          printf "%s\n" "native-update-v1" > dist/zagros/_internal/zagros-native-update-v1
           cp offline-install.sh dist/offline-install.sh
           chmod +x dist/offline-install.sh
           tar -czf "zagros-linux-${{ matrix.arch }}.tar.gz" -C dist zagros offline-install.sh

@@ -17,3 +17,14 @@ and the upstream `COPYING` file under
 
 ACCEL-PPP is not linked into Zagros. It is invoked as an independent daemon and
 communicates through a loopback management socket and provider-owned files.
+
+## Zagros host agents
+
+`native-agent/zagros-ssh-accounting-agent` is copied from
+[ZagrosGM/zagros-scripts](https://github.com/ZagrosGM/zagros-scripts) at
+commit `6bb6956391ea93e77e1e67028731d0a770686bab`.
+`native-agent/zagros-native-host-agent` is adapted from the host agent at the
+same commit for systemd binary deployments. Both are licensed under the GNU
+Affero General Public License, version 3, distributed in this repository's
+`LICENSE` file. The native host agent has additional input validation and
+systemd-specific lifecycle handling.

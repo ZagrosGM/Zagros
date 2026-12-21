@@ -188,6 +188,7 @@ export default function Subscriptions() {
               <CardHeader title={t("portal identity")} subtitle={t("what users see on their subscription page")} />
               <div className="grid gap-4">
                 <Field label={t("portal title")}><Input value={form.portal_title} onChange={(e) => setForm({ ...form, portal_title: e.target.value })} /></Field>
+                <Field label={t("portal brand")} hint={t("portal brand hint")}><Input value={form.brand ?? ""} onChange={(e) => setForm({ ...form, brand: e.target.value || "Zagros" })} placeholder="Zagros" /></Field>
                 <Field label={t("app name")}><Input value={form.app_name} onChange={(e) => setForm({ ...form, app_name: e.target.value })} /></Field>
                 <div className="grid gap-4 sm:grid-cols-2">
                   <Field label={t("public domain")}><Input value={form.public_domain ?? ""} onChange={(e) => setForm({ ...form, public_domain: e.target.value || null })} dir="ltr" placeholder="example.com" /></Field>

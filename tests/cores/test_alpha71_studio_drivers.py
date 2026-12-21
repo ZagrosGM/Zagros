@@ -943,13 +943,15 @@ def test_softether_ipsec_backend_local_preflight(monkeypatch):
 
     backend.ipsec_services_set(l2tp=False, l2tp_raw=False, etherip=False,
                                psk="abc123", default_hub="DEFAULT")
+    # issue #5 bug E: the IPsec switch is followed by Flush so the change is
+    # written to vpn_server.config before the panel can restart.
     assert sent == ["IPsecEnable /L2TP:no /L2TPRAW:no /ETHERIP:no "
-                    "/PSK:abc123 /DEFAULTHUB:DEFAULT"]
+                    "/PSK:abc123 /DEFAULTHUB:DEFAULT", "Flush"]
     for bad in ("", "   ", None):
         with pytest.raises(CoreError, match="pre-shared key"):
             backend.ipsec_services_set(l2tp=False, l2tp_raw=False, etherip=False,
                                        psk=bad, default_hub="DEFAULT")
-    assert len(sent) == 1  # nothing reached vpncmd for the refused calls
+    assert len(sent) == 2  # nothing reached vpncmd for the refused calls
     with pytest.raises(CoreError, match="default hub"):
         backend.ipsec_services_set(l2tp=True, l2tp_raw=False, etherip=False,
                                    psk="x", default_hub="")
@@ -958,8 +960,9 @@ def test_softether_ipsec_backend_local_preflight(monkeypatch):
                                    psk='a"b', default_hub="DEFAULT")
     backend.ipsec_services_set(l2tp=True, l2tp_raw=False, etherip=False,
                                psk="my pass phrase", default_hub="DEFAULT")
-    assert sent[-1] == ('IPsecEnable /L2TP:yes /L2TPRAW:no /ETHERIP:no '
+    assert sent[-2] == ('IPsecEnable /L2TP:yes /L2TPRAW:no /ETHERIP:no '
                         '/PSK:"my pass phrase" /DEFAULTHUB:DEFAULT')
+    assert sent[-1] == "Flush"
 
     table = (
         "SoftEther VPN Command Line Management Utility (vpncmd command) Version 5.02\n"

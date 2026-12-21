@@ -810,10 +810,17 @@ def render_page_html(page: PortalPage, template_name: str | None = None,
             f' · <a href="{_esc(page.support_url)}" rel="noopener">'
             f'{_esc(_t(page, "support"))}</a>'
         )
-    footer = (
-        f'<div class="footer">{_esc(_t(page, "footer_powered"))} '
-        f"<b>{_esc(page.brand)}</b>{support}</div>"
-    )
+    if page.powered_by:
+        footer = (
+            f'<div class="footer">{_esc(_t(page, "footer_powered"))} '
+            f"<b>{_esc(page.brand)}</b>{support}</div>"
+        )
+    elif support:
+        # White-label (show_powered_by=false): no vendor line at all — a
+        # configured support link still has a home in the footer.
+        footer = f'<div class="footer">{support.lstrip(" ·")}</div>'
+    else:
+        footer = ""
     return f"""<!doctype html>
 <html lang="{_esc(page.lang)}" dir="{_esc(page.direction)}" data-theme="light">
 <head>

@@ -744,3 +744,106 @@ def _run_all() -> None:
 
 if __name__ == "__main__":
     _run_all()
+
+
+# --------------------------------------------------------------------------- #
+# issue #7: uninstall must sweep leftover listener-hook firewall rules
+# --------------------------------------------------------------------------- #
+
+def _fake_iptables(rules_by_table: dict[str, list[str]]):
+    """A subprocess.run stand-in that answers `iptables -t T -S CHAIN` and
+    records every `-D` delete."""
+    calls: list[list[str]] = []
+
+    class _Result:
+        def __init__(self, rc: int, out: str = ""):
+            self.returncode = rc
+            self.stdout = out
+            self.stderr = ""
+
+    def runner(argv, **kwargs):
+        calls.append(list(argv))
+        if argv[:2] == ["iptables", "-t"] and "-S" in argv:
+            table = argv[2]
+            chain = argv[argv.index("-S") + 1]
+            lines = rules_by_table.get(f"{table}:{chain}", [])
+            return _Result(0, "\n".join(
+                ["-N " + chain, *lines, "COMMIT"]) + "\n")
+        if "-D" in argv:
+            # deletion always succeeds here (idempotent loop stops on rc!=0)
+            spec = " ".join(argv[argv.index("-D") + 1:])
+            key = f"{argv[2]}:{argv[argv.index('-D') + 1]}"
+            rules = rules_by_table.get(key, [])
+            current = "-A " + spec
+            if current in rules:
+                rules.remove(current)
+                return _Result(0)
+            return _Result(1)
+        return _Result(1)
+
+    return runner, calls
+
+
+def test_uninstall_sweeps_only_this_cores_subnet_rules() -> None:
+    """Leftover FORWARD/POSTROUTING rules from the listener hooks are deleted
+    by subnet; rules of another core/interface are never touched."""
+    from app.cores.drivers.openvpn.driver import _sweep_openvpn_firewall
+
+    rules = {
+        "filter:FORWARD": [
+            "-A FORWARD -i tun0 -s 10.8.0.0/24 -j ACCEPT",
+            "-A FORWARD -o tun0 -d 10.8.0.0/24 -j ACCEPT",
+            # another core's rule (different subnet) must survive
+            "-A FORWARD -i mzwg0 -s 10.66.0.0/24 -j ACCEPT",
+            "-A FORWARD -i eth0 -j ACCEPT",
+        ],
+        "nat:POSTROUTING": [
+            "-A POSTROUTING -s 10.8.0.0/24 -o eth0 -j MASQUERADE",
+            "-A POSTROUTING -s 10.9.0.0/24 -o eth0 -j MASQUERADE",
+            "-A POSTROUTING -s 172.17.0.0/16 -o eth0 -j MASQUERADE",
+        ],
+    }
+    runner, calls = _fake_iptables(rules)
+    removed = _sweep_openvpn_firewall(["10.8.0.0/24"], runner=runner)
+
+    assert removed == 3
+    assert rules["filter:FORWARD"] == [
+        "-A FORWARD -i mzwg0 -s 10.66.0.0/24 -j ACCEPT",
+        "-A FORWARD -i eth0 -j ACCEPT",
+    ]
+    assert rules["nat:POSTROUTING"] == [
+        "-A POSTROUTING -s 10.9.0.0/24 -o eth0 -j MASQUERADE",
+        "-A POSTROUTING -s 172.17.0.0/16 -o eth0 -j MASQUERADE",
+    ]
+
+
+def test_uninstall_driver_calls_sweep_with_listener_subnets(monkeypatch) -> None:
+    """driver.uninstall() stops the daemon and then sweeps the firewall."""
+    import app.cores.drivers.openvpn.driver as mod
+
+    swept: list[list[str]] = []
+    monkeypatch.setattr(mod, "_sweep_openvpn_firewall",
+                        lambda subnets: swept.append(list(subnets)) or 0)
+    driver, backend = _driver()
+    backend.running = True
+    driver.settings["listeners"] = [
+        {**driver.settings["listeners"][0], "tag": "openvpn",
+         "subnet": "10.8.0.0", "netmask": "255.255.255.0"},
+        {**driver.settings["listeners"][0], "tag": "ovpn-2",
+         "subnet": "10.9.0.0", "netmask": "255.255.255.0"},
+    ]
+
+    asyncio.run(driver.uninstall())
+
+    assert swept == [["10.8.0.0/24", "10.9.0.0/24"]]
+    assert backend.running is False
+
+
+def test_sweep_without_iptables_is_not_fatal() -> None:
+    from app.cores.drivers.openvpn.driver import _sweep_openvpn_firewall
+
+    def runner(argv, **kwargs):
+        raise FileNotFoundError("iptables")
+
+    assert _sweep_openvpn_firewall(["10.8.0.0/24"], runner=runner) == 0
+    assert _sweep_openvpn_firewall([], runner=runner) == 0

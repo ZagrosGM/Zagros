@@ -66,7 +66,9 @@ class PortalService:
             host = parsed.hostname or ""
         if not host:
             host = str(request_host or "").strip()
-        return DeliveryContext(brand=settings.brand,
+        brand_of = getattr(settings, "effective_brand", None)
+        brand = brand_of() if callable(brand_of) else (getattr(settings, "brand", "") or "Zagros")
+        return DeliveryContext(brand=brand,
                                public_host=host or None)
 
     @staticmethod
@@ -93,6 +95,10 @@ class PortalService:
         if ctx is None:
             return None
         settings = await self._settings.get_portal_settings()
+        # Single brand resolution for the whole page (issue #10/#17): explicit
+        # portal override → white-label panel name → app name → "Zagros".
+        brand = settings.effective_brand()
+        powered_by = settings.powered_by is not False
         page_lang = (lang or settings.default_lang or "fa").split("-")[0]
         direction = "rtl" if page_lang in ("fa", "ar", "he") else "ltr"
 
@@ -101,8 +107,9 @@ class PortalService:
             # Mode 2: not a single byte of configuration material is emitted.
             return PortalPage(
                 kind=PageKind.APP_DOWNLOAD,
-                brand=settings.brand,
+                brand=brand,
                 app_name=settings.app_name,
+                powered_by=powered_by,
                 title=settings.portal_title,
                 lang=page_lang, direction=direction,
                 user=ctx.user.model_copy(update={"client_auth_mode": mode}),
@@ -136,15 +143,16 @@ class PortalService:
                 ))
                 continue
             for section in profile.sections:
-                section.title = f"{settings.brand} · {section.title}" if not section.title.startswith(settings.brand) else section.title
+                section.title = f"{brand} · {section.title}" if not section.title.startswith(brand) else section.title
             sections.extend(profile.sections)
             if profile.note:
                 notes.append(profile.note)
 
         return PortalPage(
             kind=PageKind.PORTAL,
-            brand=settings.brand,
+            brand=brand,
             app_name=settings.app_name,
+            powered_by=powered_by,
             title=settings.portal_title,
             lang=page_lang, direction=direction,
             user=ctx.user,

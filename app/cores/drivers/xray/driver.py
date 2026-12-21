@@ -255,7 +255,52 @@ class XrayDriver(BaseCoreDriver):
         # certificate-by-path wizard mode (validated
         # against the same PEM rules as pasted content).
         "certificate_path", "certificate_key_path",
+        # VLESS-native encryption (xray vlessenc / ML-KEM-768): the inbound
+        # holds the PRIVATE decryption key; `encryption` is the client-side
+        # mirror 3x-ui stores on the inbound row (stripped before xray sees
+        # it — the binary refuses a per-client/inbound `encryption`). The
+        # inbound-level `flow` is applied as the default for its users.
+        "decryption", "encryption", "testseed",
+        # XHTTP (SplitHTTP) full knob matrix — streamSettings.xhttpSettings.
+        # Client-only knobs are tolerated here (xray's inbound ignores them
+        # but ACCEPTS the keys; 3x-ui stores them on the inbound row so the
+        # share-link builder can hand them to clients) — validated by
+        # `xray run -test` on 26.11.9.
+        "scMaxEachPostBytes", "scMaxBufferedPosts", "scMinPostsIntervalMs",
+        "scStreamUpServerSecs", "serverMaxHeaderBytes",
+        "xPaddingBytes", "xPaddingObfsMode", "xPaddingKey", "xPaddingHeader",
+        "xPaddingPlacement", "xPaddingMethod",
+        "sessionIDPlacement", "sessionIDKey", "sessionIDTable", "sessionIDLength",
+        "seqPlacement", "seqKey",
+        "uplinkDataPlacement", "uplinkDataKey", "uplinkChunkSize",
+        "uplinkHTTPMethod", "noSSEHeader", "noGRPCHeader",
+        "xmux_maxConcurrency", "xmux_maxConnections", "xmux_cMaxReuseTimes",
+        "xmux_hMaxRequestTimes", "xmux_hMaxReusableSecs", "xmux_hKeepAlivePeriod",
+        # server-side depth (report: "the wizard has no advanced stream settings"):
+        # every key below lands in the native streamSettings / sniffing /
+        # allocate block and was verified with `xray run -test` on 26.11.9.
+        "udp_relay",
+        "heartbeatPeriod",
+        "idle_timeout", "health_check_timeout", "permit_without_stream",
+        "initial_windows_size",
+        "uplinkCapacity", "downlinkCapacity", "readBufferSize", "writeBufferSize",
+        "cwndMultiplier", "maxSendingWindow",
+        "accept_proxy_protocol",
+        "sockopt_mark", "sockopt_tcp_fast_open", "sockopt_tcp_fast_open_queue",
+        "sockopt_tcp_no_delay", "sockopt_tcp_mptcp", "sockopt_tcp_keep_alive_idle",
+        "sockopt_tcp_keep_alive_interval", "sockopt_tcp_user_timeout",
+        "sockopt_tcp_congestion", "sockopt_tcp_window_clamp", "sockopt_tcp_max_seg",
+        "sockopt_penetrate", "sockopt_v6only", "sockopt_domain_strategy",
+        "sockopt_tproxy", "sockopt_interface", "sockopt_bind_address",
+        "sockopt_trusted_xff", "sockopt_custom",
+        "sniffing_enabled", "dest_override", "sniffing_route_only",
+        "sniffing_metadata_only", "sniffing_domains_excluded",
+        "allocate_strategy", "allocate_refresh", "allocate_concurrency",
     }
+
+    #: transports where xray actually reads ``sockopt.trustedXForwardedFor``
+    _TRUSTED_XFF_TRANSPORTS = {"ws", "httpupgrade", "xhttp"}
+    _TRANSPORT_LIKE_NETWORKS = {"tcp", "raw"}
 
     async def apply_studio_document(self, document: dict[str, Any]) -> None:
         """Adopt the studio document as THE running xray configuration."""
@@ -351,21 +396,117 @@ class XrayDriver(BaseCoreDriver):
             "protocol": proto,
             "settings": self._studio_protocol_settings(proto, raw),
             "streamSettings": self._studio_stream_settings(tag, raw),
-            "sniffing": {
-                "enabled": True,
-                "destOverride": ["http", "tls", "quic"],
-                "routeOnly": True,
-            },
+            "sniffing": self._studio_sniffing(tag, raw),
         }
+        allocate = self._studio_allocate(tag, raw)
+        if allocate:
+            inbound["allocate"] = allocate
         return inbound
 
     @staticmethod
-    def _studio_protocol_settings(proto: str, raw: dict[str, Any]) -> dict[str, Any]:
+    def _studio_testseed(tag: str, raw: dict[str, Any]) -> list[int]:
+        """Vision testseed — exactly 4 positive integers (the binary rejects a
+        string and anything but a 4-element uint32 array is silently useless:
+        `if len(account.Testseed) < 4 { account.Testseed = c.Testseed }`)."""
+        value = raw.get("testseed")
+        if value in (None, "", []):
+            return []
+        if isinstance(value, str):
+            parts = [p.strip() for p in value.replace(" ", ",").split(",") if p.strip()]
+        elif isinstance(value, (list, tuple)):
+            parts = list(value)
+        else:
+            raise CoreError(
+                f"studio inbound '{tag}': testseed must be 4 positive integers "
+                "(e.g. 900,500,900,256).")
+        try:
+            numbers = [int(p) for p in parts]
+        except (TypeError, ValueError) as exc:
+            raise CoreError(
+                f"studio inbound '{tag}': testseed must be 4 positive integers, "
+                f"got {value!r}.") from exc
+        if len(numbers) != 4 or any(n <= 0 or n > 0xFFFFFFFF for n in numbers):
+            raise CoreError(
+                f"studio inbound '{tag}': testseed needs EXACTLY 4 positive "
+                f"integers (xray defaults to 900,500,900,256), got {numbers!r}.")
+        return numbers
+
+    @staticmethod
+    def _studio_vless_encryption(tag: str, raw: dict[str, Any]) -> tuple[str, str]:
+        """(decryption, encryption) for a VLESS wizard inbound.
+
+        The inbound's native ``settings.decryption`` is REQUIRED by the binary
+        (`please add/set "decryption":"none"`); the client-side mirror
+        ``encryption`` is stored by 3x-ui on the inbound row and STRIPPED
+        before xray sees the config — the binary refuses `"encryption"`
+        inside inbound settings ("VLESS users: \"encryption\" should not be
+        in inbound settings").  The value is derived from the decryption key
+        when the operator only filled decryption."""
+        from app.studio import vlessenc
+
+        try:
+            decryption = vlessenc.validate_inbound(
+                raw.get("decryption"), context=f"VLESS inbound '{tag}'")
+        except vlessenc.VlessEncryptionError as exc:
+            raise CoreError(str(exc)) from exc
+        encryption = str(raw.get("encryption") or "").strip()
+        expected = ""
+        if decryption != "none":
+            try:
+                expected = vlessenc.client_decryption_to_encryption(decryption)
+            except vlessenc.VlessEncryptionError as exc:
+                raise CoreError(
+                    f"VLESS inbound '{tag}': cannot derive the client "
+                    f"encryption key from decryption — {exc}") from exc
+        if encryption in ("", "none"):
+            # operator filled only the server key: the client mirror is
+            # DERIVED from it (the public half) — never typed twice.
+            encryption = expected or "none"
+        else:
+            try:
+                vlessenc.validate_client(encryption,
+                                         context=f"VLESS inbound '{tag}'")
+            except vlessenc.VlessEncryptionError as exc:
+                raise CoreError(str(exc)) from exc
+            if expected and encryption != expected:
+                # a link whose encryption key is not the public half of the
+                # decryption key can never complete a handshake — fail loudly
+                # at apply time instead of shipping dead links.
+                raise CoreError(
+                    f"VLESS inbound '{tag}': the encryption key does not "
+                    "match the decryption key (it must be the public half "
+                    "of the same pair — use the wizard's generate button).")
+        return decryption, encryption
+
+    @classmethod
+    def _studio_protocol_settings(cls, proto: str, raw: dict[str, Any]) -> dict[str, Any]:
         if proto in ("vless", "vmess", "trojan"):
             settings: dict[str, Any] = {"clients": []}
             if proto == "vless":
-                settings["decryption"] = "none"
+                tag = str(raw.get("tag") or "")
+                decryption, encryption = cls._studio_vless_encryption(tag, raw)
+                settings["decryption"] = decryption
+                # the client-side mirror (3x-ui stores exactly this pair on
+                # the row: `{"clients":[],"decryption":"…","encryption":"…"}`);
+                # xray's inbound config struct has no such field and ignores
+                # it (verified rc0 on 26.11.9 + 26.3.27) — the share links
+                # read it back from the catalog.
+                settings["encryption"] = encryption
+                flow = str(raw.get("flow") or "").strip()
+                if flow:
+                    if flow not in ("xtls-rprx-vision",):
+                        raise CoreError(
+                            f"VLESS inbound '{tag}': settings.flow only accepts "
+                            "\"xtls-rprx-vision\" (the -udp443 variant is a "
+                            "per-CLIENT flag, not an inbound setting — xray: "
+                            "VLESS \"settings.flow\" doesn't support it).")
+                    settings["flow"] = flow
+                testseed = cls._studio_testseed(tag, raw)
+                if testseed:
+                    settings["testseed"] = testseed
             return settings
+        udp_relay = (True if raw.get("udp_relay") in (None, "")
+                     else cls._studio_bool(raw["udp_relay"]))
         if proto == "shadowsocks":
             method = str(raw.get("method") or "")
             if method.startswith("2022-"):
@@ -385,10 +526,10 @@ class XrayDriver(BaseCoreDriver):
                 )
             # per-user method+password live on each client entry; the panel
             # attaches users at restart/include_db_users time
-            return {"clients": [], "network": "tcp,udp"}
+            return {"clients": [], "network": "tcp,udp" if udp_relay else "tcp"}
         if proto == "socks":
             auth = str(raw.get("auth") or "noauth")
-            settings = {"udp": True, "auth": auth}
+            settings = {"udp": udp_relay, "auth": auth}
             if auth == "password":
                 user, password = raw.get("username"), raw.get("password")
                 if not user or not password:
@@ -417,7 +558,8 @@ class XrayDriver(BaseCoreDriver):
             raise CoreError("dokodemo-door target port must be numeric.") from exc
         if not 1 <= target_port <= 65535:
             raise CoreError("dokodemo-door needs a target port between 1 and 65535.")
-        return {"address": address, "port": target_port, "network": "tcp,udp"}
+        return {"address": address, "port": target_port,
+                "network": "tcp,udp" if udp_relay else "tcp"}
 
     def _studio_stream_settings(self, tag: str, raw: dict[str, Any]) -> dict[str, Any]:
         net = str(raw.get("transport") or "tcp").lower()
@@ -436,6 +578,11 @@ class XrayDriver(BaseCoreDriver):
                 headers["Host"] = str(host)
             if headers:
                 settings["headers"] = headers
+            heartbeat = self._studio_int(tag, raw, "heartbeatPeriod", minimum=0)
+            if heartbeat:
+                # a REAL server keep-alive (xray pings every N seconds) and the
+                # same value is projected into the share links
+                settings["heartbeatPeriod"] = heartbeat
             stream["wsSettings"] = settings
         elif net == "httpupgrade":
             settings = {"path": path or "/"}
@@ -451,26 +598,35 @@ class XrayDriver(BaseCoreDriver):
                 settings["authority"] = str(raw["authority"])
             if raw.get("multi_mode"):
                 settings["multiMode"] = True
+            idle = self._studio_int(tag, raw, "idle_timeout", minimum=0)
+            if idle:
+                settings["idle_timeout"] = idle
+            health = self._studio_int(tag, raw, "health_check_timeout", minimum=0)
+            if health:
+                settings["health_check_timeout"] = health
+            if self._studio_bool(raw.get("permit_without_stream")):
+                settings["permit_without_stream"] = True
+            window = self._studio_int(tag, raw, "initial_windows_size", minimum=0)
+            if window:
+                settings["initial_windows_size"] = window
             stream["grpcSettings"] = settings
         elif net == "xhttp":
-            settings = {"path": path or "/"}
-            if host:
-                settings["host"] = str(host)
-            if raw.get("mode"):
-                settings["mode"] = str(raw["mode"])
-            stream["xhttpSettings"] = settings
+            stream["xhttpSettings"] = self._studio_xhttp_settings(tag, raw)
         elif net == "mkcp":
             # Xray >= 25 removed the header/seed levers ("migrated to
             # finalmask ... mkcp-original & mkcp-aes128gcm"); what remains is
             # the pure UDP transport with tuning fields.
             stream["network"] = "mkcp"
             settings = {}
-            if raw.get("mtu"):
-                settings["mtu"] = int(raw["mtu"])
-            if raw.get("tti"):
-                settings["tti"] = int(raw["tti"])
+            for key, minimum in (("mtu", 576), ("tti", 10),
+                                 ("uplinkCapacity", 0), ("downlinkCapacity", 0),
+                                 ("readBufferSize", 0), ("writeBufferSize", 0),
+                                 ("cwndMultiplier", 0), ("maxSendingWindow", 0)):
+                value = self._studio_int(tag, raw, key, minimum=minimum)
+                if value is not None:
+                    settings[key] = value
             if raw.get("congestion") is not None:
-                settings["congestion"] = bool(raw["congestion"])
+                settings["congestion"] = self._studio_bool(raw["congestion"])
             stream["kcpSettings"] = settings
         elif net == "tcp":
             camouflage = self._studio_tcp_settings(tag, raw)
@@ -481,8 +637,215 @@ class XrayDriver(BaseCoreDriver):
                 f"xray cannot serve transport '{net}' — supported: tcp, ws, "
                 "httpupgrade, grpc, xhttp, mkcp."
             )
+        sockopt = self._studio_sockopt(tag, raw, net)
+        if sockopt:
+            stream["sockopt"] = sockopt
         stream.update(self._studio_security(tag, raw))
         return stream
+
+    # ------------------------------------------------------------------ #
+    # server-side depth helpers (sockopt / sniffing / allocate)
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _studio_bool(value: Any) -> bool:
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on")
+        return bool(value)
+
+    @staticmethod
+    def _studio_int(tag: str, raw: dict[str, Any], key: str, *,
+                    minimum: int | None = None,
+                    allow_hex: bool = False) -> int | None:
+        """Strict integer field read; ``None`` when the operator left it blank.
+
+        A blank placeholder in the wizard must not become ``0`` (0 is a real
+        xray value for several of these knobs), and a typo must fail here with
+        the field name instead of surfacing as an opaque core restart.
+        """
+        value = raw.get(key)
+        if value in (None, ""):
+            return None
+        if isinstance(value, bool):
+            raise CoreError(f"inbound '{tag}': {key} must be an integer, got {value!r}.")
+        text = str(value).strip()
+        try:
+            # fwmark is conventionally written in hex (0x255); everything else
+            # is decimal only so a stray "0x" cannot hide a typo.
+            number = int(text, 0) if allow_hex and text.lower().startswith("0x") else int(text)
+        except (TypeError, ValueError) as exc:
+            raise CoreError(
+                f"inbound '{tag}': {key} must be an integer, got {value!r}.") from exc
+        if minimum is not None and number < minimum:
+            raise CoreError(
+                f"inbound '{tag}': {key} must be >= {minimum}, got {number}.")
+        return number
+
+    _SOCKOPT_STRATEGIES = {"AsIs", "UseIP", "UseIPv4", "UseIPv6", "UseIPv4v6"}
+    _SOCKOPT_TPROXY = {"off", "redirect", "tproxy"}
+
+    def _studio_sockopt(self, tag: str, raw: dict[str, Any],
+                        net: str) -> dict[str, Any]:
+        """Wizard sockopt fields → ``streamSettings.sockopt``.
+
+        Every key produced here was verified with ``xray run -test`` against
+        Xray 26.11.9. Two honesty rules:
+
+        * ``trustedXForwardedFor`` is only read by the ws/httpupgrade/xhttp
+          transports — asking for it on anything else used to be accepted and
+          silently ignored, which is exactly the "looks configured, does
+          nothing" failure the operator reported. It now fails with the reason.
+        * ``customSockopt`` entries are emitted in xray's real shape
+          (``{"type":"int","system":"linux","level":"6","opt":"19","value":"1"}``
+          — all three numerics are STRINGS; a JSON number is refused by the
+          binary: "cannot unmarshal number into ... .opt of type string").
+        """
+        sockopt: dict[str, Any] = {}
+        for key, target, minimum in (
+            ("sockopt_mark", "mark", 0),
+            ("sockopt_tcp_fast_open_queue", "tcpFastOpenQueue", 0),
+            ("sockopt_tcp_keep_alive_idle", "tcpKeepAliveIdle", 0),
+            ("sockopt_tcp_keep_alive_interval", "tcpKeepAliveInterval", 0),
+            ("sockopt_tcp_user_timeout", "tcpUserTimeout", 0),
+            ("sockopt_tcp_window_clamp", "tcpWindowClamp", 0),
+            ("sockopt_tcp_max_seg", "tcpMaxSeg", 0),
+        ):
+            value = self._studio_int(tag, raw, key, minimum=minimum,
+                                     allow_hex=(target == "mark"))
+            if value is not None:
+                sockopt[target] = value
+        for key, target in (
+            ("sockopt_tcp_fast_open", "tcpFastOpen"),
+            ("sockopt_tcp_no_delay", "tcpNoDelay"),
+            ("sockopt_tcp_mptcp", "tcpMptcp"),
+            ("sockopt_penetrate", "penetrate"),
+            ("sockopt_v6only", "v6only"),
+        ):
+            if raw.get(key) is not None:
+                value = self._studio_bool(raw[key])
+                if value:  # xray's own defaults are false: omit the no-op
+                    sockopt[target] = True
+        if self._studio_bool(raw.get("accept_proxy_protocol")):
+            if net not in self._TRANSPORT_LIKE_NETWORKS and net not in (
+                    "ws", "httpupgrade", "xhttp", "grpc"):
+                raise CoreError(
+                    f"inbound '{tag}': the PROXY protocol needs a stream that "
+                    f"rides TCP — transport '{net}' cannot carry it.")
+            sockopt["acceptProxyProtocol"] = True
+        congestion = str(raw.get("sockopt_tcp_congestion") or "").strip()
+        if congestion:
+            if not congestion.replace("_", "").isalnum():
+                raise CoreError(
+                    f"inbound '{tag}': tcpCongestion '{congestion}' is not a "
+                    "kernel congestion-control name.")
+            sockopt["tcpCongestion"] = congestion
+        strategy = str(raw.get("sockopt_domain_strategy") or "").strip()
+        if strategy:
+            if strategy not in self._SOCKOPT_STRATEGIES:
+                raise CoreError(
+                    f"inbound '{tag}': domainStrategy '{strategy}' is not one "
+                    f"of {sorted(self._SOCKOPT_STRATEGIES)}.")
+            sockopt["domainStrategy"] = strategy
+        tproxy = str(raw.get("sockopt_tproxy") or "").strip()
+        if tproxy:
+            if tproxy not in self._SOCKOPT_TPROXY:
+                raise CoreError(
+                    f"inbound '{tag}': tproxy '{tproxy}' is not one of "
+                    f"{sorted(self._SOCKOPT_TPROXY)}.")
+            sockopt["tproxy"] = tproxy
+        for key, target in (("sockopt_interface", "interface"),
+                            ("sockopt_bind_address", "bindAddress")):
+            value = str(raw.get(key) or "").strip()
+            if value:
+                if any(ch.isspace() for ch in value):
+                    raise CoreError(f"inbound '{tag}': {key} cannot contain spaces.")
+                sockopt[target] = value
+        trusted = [line.strip() for line in
+                   str(raw.get("sockopt_trusted_xff") or "").replace(",", "\n").splitlines()
+                   if line.strip()]
+        if trusted:
+            if net not in self._TRUSTED_XFF_TRANSPORTS:
+                raise CoreError(
+                    f"inbound '{tag}': trustedXForwardedFor is only honoured by "
+                    "xray on WebSocket, HTTPUpgrade and XHTTP — on "
+                    f"'{net}' it would be accepted and silently ignored. Pick "
+                    "one of those transports, or clear the header list.")
+            sockopt["trustedXForwardedFor"] = trusted
+        custom = []
+        for index, line in enumerate(
+                str(raw.get("sockopt_custom") or "").splitlines(), start=1):
+            text = line.split("#", 1)[0].strip()
+            if not text:
+                continue
+            parts = [part.strip() for part in text.replace(" ", ":").split(":") if part.strip()]
+            if len(parts) != 3 or not all(part.isdigit() for part in parts):
+                raise CoreError(
+                    f"inbound '{tag}': custom sockopt line {index} ({text!r}) must "
+                    "be 'level:opt:value' with three integers, e.g. 6:19:1.")
+            level, opt, value = parts
+            custom.append({"type": "int", "system": "linux", "level": level,
+                           "opt": opt, "value": value})
+        if custom:
+            sockopt["customSockopt"] = custom
+        return sockopt
+
+    _SNIFF_PROTOCOLS = {"http", "tls", "quic", "fakedns"}
+
+    def _studio_sniffing(self, tag: str, raw: dict[str, Any]) -> dict[str, Any]:
+        """Wizard sniffing fields → ``inbound.sniffing``.
+
+        The historical hardcoded block (http/tls/quic + routeOnly) stays the
+        default; the wizard can now switch it off entirely (a pure port
+        forward, or a listener whose traffic must never be inspected) and pick
+        the override set.
+        """
+        if raw.get("sniffing_enabled") in (None, ""):
+            enabled = True
+        else:
+            enabled = self._studio_bool(raw["sniffing_enabled"])
+        if not enabled:
+            return {"enabled": False}
+        override = raw.get("dest_override")
+        if isinstance(override, str):
+            override = [part.strip() for part in override.split(",") if part.strip()]
+        override = [str(item) for item in (override or []) if str(item).strip()]
+        if not override:
+            override = ["http", "tls", "quic"]
+        unknown = sorted(set(override) - self._SNIFF_PROTOCOLS)
+        if unknown:
+            raise CoreError(
+                f"inbound '{tag}': sniffing cannot override {unknown} — xray "
+                f"knows {sorted(self._SNIFF_PROTOCOLS)}.")
+        excluded = [line.strip() for line in
+                    str(raw.get("sniffing_domains_excluded") or "").replace(",", "\n").splitlines()
+                    if line.strip()]
+        sniffing: dict[str, Any] = {"enabled": True, "destOverride": override}
+        if raw.get("sniffing_route_only") is not None:
+            sniffing["routeOnly"] = self._studio_bool(raw["sniffing_route_only"])
+        else:
+            sniffing["routeOnly"] = True
+        if self._studio_bool(raw.get("sniffing_metadata_only")):
+            sniffing["metadataOnly"] = True
+        if excluded:
+            sniffing["domainsExcluded"] = excluded
+        return sniffing
+
+    def _studio_allocate(self, tag: str, raw: dict[str, Any]) -> dict[str, Any]:
+        """Wizard buffering fields → ``inbound.allocate`` (buffer pooling)."""
+        strategy = str(raw.get("allocate_strategy") or "").strip()
+        refresh = self._studio_int(tag, raw, "allocate_refresh", minimum=1)
+        concurrency = self._studio_int(tag, raw, "allocate_concurrency", minimum=1)
+        if strategy and strategy not in ("always", "random"):
+            raise CoreError(
+                f"inbound '{tag}': allocate strategy '{strategy}' is not one of "
+                "['always', 'random'].")
+        allocate: dict[str, Any] = {}
+        if strategy:
+            allocate["strategy"] = strategy
+        if refresh is not None:
+            allocate["refresh"] = refresh
+        if concurrency is not None:
+            allocate["concurrency"] = concurrency
+        return allocate
 
     @staticmethod
     def _studio_tcp_settings(tag: str, raw: dict[str, Any]) -> dict[str, Any]:
@@ -572,6 +935,267 @@ class XrayDriver(BaseCoreDriver):
                 },
             }
         }
+
+    @staticmethod
+    def _studio_xhttp_settings(tag: str, raw: dict[str, Any]) -> dict[str, Any]:
+        """Full XHTTP (SplitHTTP) wizard field set -> ``xhttpSettings``.
+
+        Mirrors the validation the binary applies in
+        ``SplitHTTPConfig.Build()`` (verified against xray 26.11.9 and
+        26.3.27 via ``run -test``): an unknown mode/placement, a Host header
+        inside ``headers``, non-positive padding bounds, ``maxConnections``
+        together with ``maxConcurrency``, an undersized session table and
+        ``GET`` / header-cookie uplink outside packet-up ALL fail the config
+        build — so they fail HERE with a readable error instead of an opaque
+        core restart. Client-only knobs (xray's inbound ignores them but
+        ACCEPTS the keys) stay on the inbound row so the share-link builder
+        can hand them to clients (3x-ui stores them the same way and strips
+        only on the wire)."""
+        from app.studio.headers import parse_http_headers
+
+        def _truthy(value: Any) -> bool:
+            if isinstance(value, str):
+                return value.strip().lower() in ("1", "true", "yes", "on")
+            return bool(value)
+
+        def _parse_range(key: str, value: Any, *, positive: bool = False) -> Any:
+            if isinstance(value, bool) or value is None:
+                raise CoreError(
+                    f"XHTTP inbound '{tag}': {key} must be an integer or an "
+                    f"'a-b' range, got {value!r}.")
+            if isinstance(value, (int, float)):
+                numbers = [int(value)]
+                wire: Any = int(value)
+            else:
+                text = str(value).strip()
+                parts = text.split("-")
+                try:
+                    numbers = [int(p) for p in parts] if all(p.strip() for p in parts) else []
+                except ValueError:
+                    numbers = []
+                if not numbers or len(numbers) > 2:
+                    raise CoreError(
+                        f"XHTTP inbound '{tag}': {key} must be an integer or "
+                        f"an 'a-b' range, got {value!r}.")
+                wire = text
+            if positive and any(n <= 0 for n in numbers):
+                raise CoreError(
+                    f"XHTTP inbound '{tag}': {key} cannot be disabled — xray "
+                    f"requires positive bounds (got {value!r}).")
+            return wire
+
+        def _range_value(key: str, *, positive: bool = False) -> Any:
+            value = raw.get(key)
+            if value in (None, ""):
+                return None
+            wire = _parse_range(key, value, positive=positive)
+            return wire
+
+        def _bounds(value: Any) -> tuple[int, int]:
+            if value is None:
+                return (0, 0)
+            if isinstance(value, int):
+                return (value, value)
+            parts = [int(p) for p in str(value).split("-")]
+            return (parts[0], parts[-1] if len(parts) > 1 else parts[0])
+
+        def _as_int(key: str) -> int:
+            value = raw.get(key)
+            if isinstance(value, bool):
+                raise CoreError(
+                    f"XHTTP inbound '{tag}': {key} must be an integer, got {value!r}.")
+            try:
+                return int(value)
+            except (TypeError, ValueError) as exc:
+                raise CoreError(
+                    f"XHTTP inbound '{tag}': {key} must be an integer, got {value!r}."
+                ) from exc
+
+        settings: dict[str, Any] = {"path": raw.get("path") or "/"}
+        if raw.get("host"):
+            settings["host"] = str(raw["host"])
+
+        mode = str(raw.get("mode") or "").strip()
+        if mode:
+            if mode not in ("auto", "packet-up", "stream-up", "stream-one"):
+                raise CoreError(
+                    f"XHTTP inbound '{tag}': unsupported mode '{mode}' — xray "
+                    "accepts auto, packet-up, stream-up, stream-one.")
+            settings["mode"] = mode
+        effective_mode = mode or "auto"
+
+        headers = parse_http_headers(raw.get("headers"),
+                                     context=f"XHTTP inbound '{tag}'")
+        if any(name.lower() == "host" for name in headers):
+            raise CoreError(
+                f"XHTTP inbound '{tag}': xray refuses a Host header inside "
+                "xhttpSettings.headers (\"headers\" can't contain \"host\") — "
+                "use the Host field above, it wins anyway.")
+        if headers:
+            settings["headers"] = headers
+
+        # --- padding ---
+        padding = _range_value("xPaddingBytes", positive=True)
+        if padding is not None:
+            settings["xPaddingBytes"] = padding
+        if raw.get("xPaddingObfsMode") is not None and _truthy(raw["xPaddingObfsMode"]):
+            settings["xPaddingObfsMode"] = True
+        for key in ("xPaddingKey", "xPaddingHeader"):
+            if raw.get(key):
+                settings[key] = str(raw[key])
+        placement = str(raw.get("xPaddingPlacement") or "").strip()
+        if placement:
+            if placement not in ("cookie", "header", "query", "queryInHeader"):
+                raise CoreError(
+                    f"XHTTP inbound '{tag}': unsupported padding placement "
+                    f"'{placement}' — xray accepts cookie, header, query, "
+                    "queryInHeader.")
+            settings["xPaddingPlacement"] = placement
+        pad_method = str(raw.get("xPaddingMethod") or "").strip()
+        if pad_method:
+            if pad_method not in ("repeat-x", "tokenish"):
+                raise CoreError(
+                    f"XHTTP inbound '{tag}': unsupported padding method "
+                    f"'{pad_method}' — xray accepts repeat-x, tokenish.")
+            settings["xPaddingMethod"] = pad_method
+
+        # --- session / sequence placement ---
+        for prefix in ("sessionID", "seq"):
+            key = f"{prefix}Placement"
+            value = str(raw.get(key) or "").strip()
+            if value:
+                if value not in ("path", "cookie", "header", "query"):
+                    raise CoreError(
+                        f"XHTTP inbound '{tag}': unsupported placement "
+                        f"'{value}' for {key} — xray accepts path, cookie, "
+                        "header, query.")
+                settings[key] = value
+            name_key = f"{prefix}Key"
+            if raw.get(name_key):
+                settings[name_key] = str(raw[name_key])
+
+        table_length = _range_value("sessionIDLength")
+        if table_length is not None:
+            settings["sessionIDLength"] = table_length
+        table = str(raw.get("sessionIDTable") or "").strip()
+        if table:
+            predefined = {
+                "ALPHABET": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                "Alphabet": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+                "BASE36": "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                "Base62": "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+                "HEX": "0123456789ABCDEF",
+                "alphabet": "abcdefghijklmnopqrstuvwxyz",
+                "base36": "0123456789abcdefghijklmnopqrstuvwxyz",
+                "hex": "0123456789abcdef",
+                "number": "0123456789",
+            }
+            resolved = predefined.get(table, table)
+            if any(ord(ch) >= 0x80 for ch in resolved):
+                raise CoreError(
+                    f"XHTTP inbound '{tag}': sessionIDTable must contain only "
+                    "ASCII characters (xray refuses anything above 0x7f).")
+            lo, hi = _bounds(table_length)
+            room_limit = 2 << 30  # xray: "sessionIDTable or sessionIDLength is too small"
+            if hi < lo or lo < 0:
+                room = 0
+            elif len(resolved) == 1:
+                room = hi - lo + 1
+            elif lo > 64:
+                room = room_limit
+            else:
+                room = 0
+                term = len(resolved) ** lo
+                for _ in range(lo, min(hi, 64) + 1):
+                    room += term
+                    if room >= room_limit:
+                        room = room_limit
+                        break
+                    term *= len(resolved)
+                if hi > 64 and room < room_limit:
+                    room = room_limit
+            if room < room_limit:
+                raise CoreError(
+                    f"XHTTP inbound '{tag}': sessionIDTable/sessionIDLength is "
+                    "too small — xray needs at least 2^31 combinations (e.g. "
+                    "Base62 with 8-16, or HEX with 8-16).")
+            if lo <= 0:
+                raise CoreError(
+                    f"XHTTP inbound '{tag}': sessionIDLength must start above "
+                    "0 when sessionIDTable is set (xray: \"sessionIDLength.from "
+                    "must be greater than 0\").")
+            settings["sessionIDTable"] = table
+
+        # --- uplink ---
+        uplink_placement = str(raw.get("uplinkDataPlacement") or "").strip()
+        if uplink_placement:
+            if uplink_placement not in ("auto", "body", "header", "cookie"):
+                raise CoreError(
+                    f"XHTTP inbound '{tag}': unsupported uplinkDataPlacement "
+                    f"'{uplink_placement}' — xray accepts auto, body, header, "
+                    "cookie.")
+            if uplink_placement in ("header", "cookie") and effective_mode != "packet-up":
+                raise CoreError(
+                    f"XHTTP inbound '{tag}': uplinkDataPlacement "
+                    f"'{uplink_placement}' is only valid in packet-up mode "
+                    "(xray: \"UplinkDataPlacement can be ... only in packet-up "
+                    "mode\").")
+            settings["uplinkDataPlacement"] = uplink_placement
+        if raw.get("uplinkDataKey"):
+            settings["uplinkDataKey"] = str(raw["uplinkDataKey"])
+        chunk = _range_value("uplinkChunkSize")
+        if chunk is not None:
+            settings["uplinkChunkSize"] = chunk
+        verb = str(raw.get("uplinkHTTPMethod") or "").strip().upper()
+        if verb:
+            if verb == "GET" and effective_mode != "packet-up":
+                raise CoreError(
+                    f"XHTTP inbound '{tag}': uplinkHTTPMethod GET is only "
+                    "valid in packet-up mode (xray: \"uplinkHTTPMethod can be "
+                    "GET only in packet-up mode\").")
+            settings["uplinkHTTPMethod"] = verb
+
+        # --- misc booleans / numbers ---
+        for key in ("noSSEHeader", "noGRPCHeader"):
+            if raw.get(key) is not None and _truthy(raw[key]):
+                settings[key] = True
+        if raw.get("scMaxBufferedPosts") not in (None, ""):
+            settings["scMaxBufferedPosts"] = _as_int("scMaxBufferedPosts")
+        if raw.get("serverMaxHeaderBytes") not in (None, ""):
+            header_bytes = _as_int("serverMaxHeaderBytes")
+            if header_bytes < 0:
+                raise CoreError(
+                    f"XHTTP inbound '{tag}': serverMaxHeaderBytes cannot be "
+                    "negative (xray: \"invalid negative value of "
+                    "maxHeaderBytes\").")
+            settings["serverMaxHeaderBytes"] = header_bytes
+        for key in ("scMaxEachPostBytes", "scMinPostsIntervalMs",
+                    "scStreamUpServerSecs"):
+            value = _range_value(key)
+            if value is not None:
+                settings[key] = value
+
+        # --- xmux (nested object; wizard exposes it as xmux_* fields) ---
+        xmux: dict[str, Any] = {}
+        for field, key in (("xmux_maxConcurrency", "maxConcurrency"),
+                           ("xmux_maxConnections", "maxConnections"),
+                           ("xmux_cMaxReuseTimes", "cMaxReuseTimes"),
+                           ("xmux_hMaxRequestTimes", "hMaxRequestTimes"),
+                           ("xmux_hMaxReusableSecs", "hMaxReusableSecs")):
+            value = _range_value(field)
+            if value is not None:
+                xmux[key] = value
+        if raw.get("xmux_hKeepAlivePeriod") not in (None, ""):
+            xmux["hKeepAlivePeriod"] = _as_int("xmux_hKeepAlivePeriod")
+        if xmux:
+            if (_bounds(xmux.get("maxConnections"))[1] > 0
+                    and _bounds(xmux.get("maxConcurrency"))[1] > 0):
+                raise CoreError(
+                    f"XHTTP inbound '{tag}': xmux maxConnections cannot be "
+                    "specified together with maxConcurrency (pick one).")
+            settings["xmux"] = xmux
+
+        return settings
 
     def _studio_security(self, tag: str, raw: dict[str, Any]) -> dict[str, Any]:
         security = str(raw.get("security") or "none").lower()
@@ -778,19 +1402,35 @@ class XrayDriver(BaseCoreDriver):
 
     @staticmethod
     def _apply_flow_policy(settings: dict[str, Any], inbound: Mapping[str, Any]) -> dict[str, Any]:
-        """XTLS flow is only valid on TCP/mKCP with tls/reality (mirrors the
-        rules previously hard-coded in app/xray/operations.py)."""
+        """XTLS Vision flow policy (mirrors app/xray/operations.py + the
+        runtime rules of the xray binary):
+
+        * raw TCP/mKCP + TLS/REALITY carries Vision;
+        * the VLESS-native encryption layer (inbound `decryption` != none)
+          carries Vision on ANY transport but xdrive — the encryption
+          handshake wraps the connection in CommonConn, which the flow
+          branch accepts on every transport;
+        * Trojan flow is a REMOVED feature in 26.x ("Flow for Trojan") —
+          always stripped for trojan inbounds."""
         adjusted = dict(settings)
         flow = adjusted.get("flow")
-        if flow:
-            network = inbound.get("network", "tcp")
-            tls_level = inbound.get("tls", "none")
-            if (
-                network not in ("tcp", "kcp")
-                or (network in ("tcp", "kcp") and tls_level not in ("tls", "reality"))
-                or inbound.get("header_type", "") == "http"
-            ):
-                adjusted["flow"] = FLOW_NONE
+        if not flow:
+            return adjusted
+        if str(inbound.get("protocol") or "") == "trojan":
+            adjusted["flow"] = FLOW_NONE
+            return adjusted
+        network = inbound.get("network", "tcp")
+        if network == "xdrive":
+            adjusted["flow"] = FLOW_NONE
+            return adjusted
+        tls_level = inbound.get("tls", "none")
+        if (network in ("tcp", "kcp", "raw")
+                and tls_level in ("tls", "reality")
+                and inbound.get("header_type", "") != "http"):
+            return adjusted
+        if str(inbound.get("decryption") or "none") not in ("", "none"):
+            return adjusted
+        adjusted["flow"] = FLOW_NONE
         return adjusted
 
     async def _inbounds(self) -> Mapping[str, dict[str, Any]]:
@@ -1111,6 +1751,21 @@ class XrayDriver(BaseCoreDriver):
         except Exception:  # noqa: BLE001 — unknown protocol: honest fallback
             return protocol
 
+    @staticmethod
+    def _derived_encryption(decryption: Any) -> str:
+        """Client-side encryption string derived from an inbound's private
+        ``decryption`` (``"none"`` when absent/off; legacy rows without the
+        key stay on ``none``)."""
+        text = str(decryption or "").strip()
+        if text in ("", "none"):
+            return "none"
+        try:
+            from app.studio import vlessenc
+
+            return vlessenc.client_decryption_to_encryption(text)
+        except Exception:  # noqa: BLE001 — legacy catalog may lack the key
+            return "none"
+
     def _compose_outbound(
         self,
         protocol: str,
@@ -1158,10 +1813,19 @@ class XrayDriver(BaseCoreDriver):
             outbound["uuid"] = str(settings["id"])
             if settings.get("flow"):
                 outbound["flow"] = settings["flow"]
+            if protocol == "vless":
+                # VLESS-native encryption: the CLIENT-side value is what the
+                # inbound row mirrors (`encryption`), derived from the
+                # server `decryption` key at apply time. "none" = off.
+                encryption = inbound.get("encryption")
+                if not encryption or encryption == "none":
+                    encryption = self._derived_encryption(inbound.get("decryption"))
+                if encryption and encryption != "none":
+                    outbound["encryption"] = str(encryption)
         elif protocol == "trojan":
             outbound["password"] = settings["password"]
-            if settings.get("flow"):
-                outbound["flow"] = settings["flow"]
+            # NOTE: trojan flow is a REMOVED feature in xray 26.x — never
+            # emitted (the binary refuses `Flow for Trojan`).
         else:  # shadowsocks
             outbound["method"] = settings.get("method")
             outbound["password"] = settings["password"]
@@ -1239,6 +1903,36 @@ class XrayDriver(BaseCoreDriver):
                 )
             transport["type"] = "grpc"
             transport["service_name"] = service_name
+        elif network in ("xhttp", "splithttp"):
+            # XHTTP: host rows may override path/Host exactly like ws; the
+            # FULL xhttpSettings knob matrix rides the transport fragment so
+            # the share-link builder can emit the 3x-ui `extra` blob.
+            hostnames = host.get("host") or inbound.get("host") or []
+            req_host = (self._render_host_value(random.choice(hostnames), variables, wild=True)
+                        if hostnames else None)
+            if host.get("use_sni_as_host") and sni:
+                req_host = sni
+            if host.get("path") is not None:
+                path = (host["path"] or "").format_map(variables)
+            else:
+                path = (inbound.get("path") or "/").format_map(variables)
+            xhttp = dict(inbound.get("xhttp") or {})
+            if not xhttp:
+                # legacy catalog rows carried only the historical five-key
+                # projection — rebuild what they had so old links stay put
+                for key in ("mode", "xPaddingBytes", "scMaxEachPostBytes",
+                            "scMinPostsIntervalMs", "noGRPCHeader"):
+                    value = inbound.get(key)
+                    if value not in (None, ""):
+                        xhttp[key] = value
+                if inbound.get("xmux"):
+                    xhttp["xmux"] = inbound.get("xmux")
+            xhttp["path"] = path or "/"
+            if req_host:
+                xhttp["host"] = req_host
+            else:
+                xhttp.pop("host", None)
+            transport = {"type": "xhttp", **xhttp}
         outbound["transport"] = transport
         return outbound
 
@@ -1508,7 +2202,8 @@ class XrayDriver(BaseCoreDriver):
                 server["users"] = [{"user": s["username"], "pass": s.get("password", "")}]
             return {"protocol": "http", "tag": name, "settings": {"servers": [server]}}, None
         if kind is OutboundKind.VLESS:
-            user = {"id": str(s["uuid"]), "encryption": "none"}
+            user = {"id": str(s["uuid"]),
+                    "encryption": str(s.get("encryption") or "none")}
             if s.get("flow"):
                 user["flow"] = s["flow"]
             native = {"protocol": "vless", "tag": name,

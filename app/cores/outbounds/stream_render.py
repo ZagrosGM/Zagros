@@ -49,14 +49,18 @@ def xray_stream_settings(s: dict) -> dict | None:
             "path": str(s.get("path") or "/"),
             **({"host": str(s["host"])} if s.get("host") else {}),
         }
-    elif network == "splithttp":
+    elif network in ("splithttp", "xhttp"):
         # Xray ≥ 24.12 renamed SplitHTTP to XHTTP (the bundled 26.x core
         # speaks xhttp); render the modern transport.
         stream["network"] = "xhttp"
-        stream["xhttpSettings"] = {
-            "path": str(s.get("path") or "/"),
-            **({"host": str(s["host"])} if s.get("host") else {}),
-        }
+        xhttp: dict = {"path": str(s.get("path") or "/")}
+        if s.get("host"):
+            xhttp["host"] = str(s["host"])
+        if s.get("mode"):
+            xhttp["mode"] = str(s["mode"])
+        if s.get("x_padding_bytes"):
+            xhttp["xPaddingBytes"] = str(s["x_padding_bytes"])
+        stream["xhttpSettings"] = xhttp
     elif network == "http":
         http: dict = {"path": str(s.get("path") or "/")}
         if s.get("host"):

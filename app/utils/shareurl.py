@@ -30,6 +30,9 @@ _META_PARAMS = {"type", "security", "encryption", "plugin", "plugin-opts"}
 _TRANSPORT_KEYS = (
     "path", "host", "serviceName", "service_name", "authority",
     "headerType", "header_type", "seed", "mode", "extra",
+    # XHTTP link extras: the flat sing-box padding param and the compact
+    # JSON blob of bidirectional xhttpSettings fields.
+    "x_padding_bytes", "xmux",
 )
 
 

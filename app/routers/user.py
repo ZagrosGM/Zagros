@@ -36,6 +36,15 @@ def _restrict_inbounds(model, admin):
     if ca:
         filtered = {c: [tg for tg in (tags or []) if tg in allowed]
                     for c, tags in ca.items()}
+        asked = sum(len(v or []) for v in ca.values())
+        kept = sum(len(v) for v in filtered.values())
+        if asked > kept:
+            # Issue #11: a core_access tag outside the admin's permission was
+            # silently dropped (200, user ends up WITHOUT the access the
+            # caller believes it granted). Mirror the Xray inbounds contract:
+            # refuse the request instead of silently shrinking the grant.
+            raise HTTPException(
+                422, "Selected inbounds are not permitted for your account")
         model.core_access = {c: t for c, t in filtered.items() if t}
 from app.db import Session, crud, get_db
 from app.dependencies import get_expired_users_list, get_validated_user, validate_dates
@@ -127,6 +136,46 @@ def _bridge_sync(request: Request, dbuser, grants) -> int | None:
             status_code=503,
             detail=f"bandwidth limiter could not apply user state: {exc}",
         ) from exc
+
+
+def _selection_differs_from_template(modify, template, dbuser) -> bool:
+    """Issue #14: does an explicit access selection in this modify differ from
+    the linked template's selection? ``{protocol: []}`` means "every inbound
+    of the protocol" on both sides, so it is expanded before comparing."""
+    fields = getattr(modify, "model_fields_set", None) or set()
+    template_inbounds = getattr(template, "inbounds_json", None)
+    if template_inbounds is None:
+        template_inbounds = {}
+    if not isinstance(template_inbounds, dict):
+        template_inbounds = {}
+
+    def _effective_inbounds(value) -> dict[str, set[str]]:
+        out: dict[str, set[str]] = {}
+        for proto, tags in (value or {}).items():
+            key = proto.value.lower() if hasattr(proto, "value") else str(proto).lower()
+            tags = [str(t) for t in (tags or [])]
+            if tags:
+                out[key] = set(tags)
+            else:
+                try:
+                    out[key] = {i["tag"] for i in
+                                xray.config.inbounds_by_protocol.get(proto, [])}
+                except Exception:  # noqa: BLE001 — unknown protocol: empty
+                    out[key] = set()
+        return out
+
+    if "inbounds" in fields:
+        sent = _effective_inbounds(modify.inbounds or {})
+        linked = _effective_inbounds(template_inbounds)
+        if sent != linked:
+            return True
+    if "core_access" in fields:
+        sent_ca = {c: sorted(t or []) for c, t in (modify.core_access or {}).items() if t}
+        linked_ca = {c: sorted(t or []) for c, t in
+                     (getattr(template, "core_access", None) or {}).items() if t}
+        if sent_ca != linked_ca:
+            return True
+    return False
 
 
 def _default_api_grants(request: Request) -> dict | None:
@@ -293,7 +342,12 @@ def add_user(
 @router.get("/user/{username}", response_model=UserResponse, responses={403: responses._403, 404: responses._404})
 def get_user(request: Request, dbuser: UserResponse = Depends(get_validated_user)):
     """Get user information"""
-    grants = _bridge_grants(request, dbuser.username)
+    try:
+        grants = _bridge_grants(request, dbuser.username)
+    except Exception as exc:  # noqa: BLE001 — issue #12: never 500 on a grant read
+        logger.warning("grant read failed for user %s: %s", dbuser.username, exc)
+        dbuser.core_access_error = True
+        return dbuser
     if grants is not None:
         dbuser.core_access = grants
     return dbuser
@@ -322,6 +376,7 @@ def modify_user(
     - **on_hold_timeout**: New UTC timestamp for when `on_hold` status should start or end. Only applicable if status is changed to 'on_hold'.
     - **on_hold_expire_duration**: New duration (in seconds) for how long the user should stay in `on_hold` status. Only applicable if status is changed to 'on_hold'.
     - **next_plan**: Next user plan (resets after use).
+    - **template_id**: Record/clear the template link without touching limits (PATCH: omitted = no change, `0` = detach).
 
     Note: Fields set to `null` or omitted will not be modified.
     """
@@ -334,11 +389,33 @@ def modify_user(
             )
     _restrict_inbounds(modified_user, admin)
 
+    # Issue #14: validate an explicitly-sent template link.
+    _fields_set = getattr(modified_user, "model_fields_set", None) or set()
+    if "template_id" in _fields_set and modified_user.template_id:
+        if crud.get_user_template(db, int(modified_user.template_id)) is None:
+            raise HTTPException(status_code=404,
+                                detail=f"template {modified_user.template_id} not found")
+
     old_status = dbuser.status
     old_download_limit = int(getattr(dbuser, "download_limit_mbps", 0) or 0)
     old_upload_limit = int(getattr(dbuser, "upload_limit_mbps", 0) or 0)
     try:
         dbuser = crud.update_user(db, dbuser, modified_user)
+
+        # Issue #14: a modify that explicitly rewrites the access selection
+        # (inbounds / core_access) away from the linked template must drop
+        # the stale link, or a later template sync would put the old
+        # template's access back on this moved user. An explicit template_id
+        # in the same request always wins (handled in update_user).
+        if ("template_id" not in _fields_set
+                and getattr(dbuser, "template_id", None)
+                and ("inbounds" in _fields_set or "core_access" in _fields_set)):
+            _tpl = crud.get_user_template(db, int(dbuser.template_id))
+            if _tpl is not None and _selection_differs_from_template(
+                    modified_user, _tpl, dbuser):
+                dbuser.template_id = None
+                db.commit()
+                db.refresh(dbuser)
     except crud.AdminLimitError as exc:
         db.rollback()
         raise HTTPException(status_code=403, detail=str(exc))
@@ -505,17 +582,41 @@ def revoke_user_credential(
 
 @router.post("/user/{username}/revoke_sub", response_model=UserResponse, responses={403: responses._403, 404: responses._404})
 def revoke_user_subscription(
+    request: Request,
     bg: BackgroundTasks,
     db: Session = Depends(get_db),
     dbuser: UserResponse = Depends(get_validated_user),
     admin: Admin = Depends(Admin.get_current),
 ):
-    """Revoke users subscription (Subscription link and proxies)"""
+    """Revoke users subscription (Subscription link and proxies)
+
+    Issue #7: the subscription link was the only thing revoked — the config
+    credentials (UUID/password) stayed valid because ``crud.revoke_user_sub``
+    routed the fresh values through ``update_user()``'s credential-preserving
+    guard. Proxy credentials are now rotated for real, and the route carries
+    the same convergence tail as ``revoke_credential``: xray reload, node
+    fan-out, platform projection (otherwise the 30 s node sweep re-pushed the
+    OLD uuid to every node), plus rotation of non-Xray core accounts.
+    """
     dbuser = crud.revoke_user_sub(db=db, dbuser=dbuser)
 
     if dbuser.status in [UserStatus.active, UserStatus.on_hold]:
         bg.add_task(xray.operations.update_user, dbuser=dbuser)
+    else:
+        bg.add_task(xray.operations.remove_user, dbuser=dbuser)
     user = UserResponse.model_validate(dbuser)
+    bg.add_task(_sync_nodes_after_user_change, request)
+    try:
+        _bridge_sync(request, dbuser, None)
+    except HTTPException as exc:
+        # The rotation itself committed; projection failure is surfaced as a
+        # warning path, never a fake total success.
+        logger.warning("revoke_sub projection failed for %s: %s",
+                       dbuser.username, exc.detail)
+    rotated = _rotate_core_credentials(request, dbuser.username)
+    if rotated:
+        logger.info("revoke_sub also rotated non-Xray credentials for %s: %s",
+                    dbuser.username, ", ".join(rotated))
     bg.add_task(
         report.user_subscription_revoked, user=user, user_admin=dbuser.admin, by=admin
     )
@@ -523,6 +624,63 @@ def revoke_user_subscription(
     logger.info(f'User "{dbuser.username}" subscription revoked')
 
     return user
+
+
+def _rotate_core_credentials(request: Request, username: str) -> list[str]:
+    """Issue #7: rotate the user's non-Xray core accounts too.
+
+    Xray credentials live in the legacy ``proxies`` table and are rotated by
+    ``crud.revoke_user_sub``. Other cores (WireGuard keys, OpenVPN/SSH/
+    SoftEther passwords, sing-box UUIDs) live only in the platform store and
+    ``apply_grants`` deliberately preserves their settings on every sync — a
+    shared WG/OpenVPN config stayed connected after a revoke. Each driver's
+    ``rotate_credentials`` (the KEY_ROTATION contract already used by
+    ``/zagros/user/{username}/core-credentials/rotate``) is applied here.
+    Cores that do not support rotation are skipped and reported.
+    """
+    runtime = _platform_runtime(request)
+    if runtime is None:
+        return []
+    rotated: list[str] = []
+    try:
+        platform_user = runtime.users.get_user_by_username(username)
+        if platform_user is None:
+            return []
+        entries = runtime.users.accounts_of(platform_user.id)
+    except Exception as exc:  # noqa: BLE001 — rotation is best-effort
+        logger.warning("revoke_sub: could not list core accounts for %s: %s",
+                       username, exc)
+        return []
+    from app.cores.exceptions import CapabilityNotSupportedError
+    from app.cores.types import UserAccount as _UA
+
+    for entry in entries:
+        core_id = entry.get("core_id")
+        if not core_id or core_id == "xray":
+            continue
+        try:
+            driver = runtime.core_manager.get(core_id)
+            account = _UA(
+                user_id=platform_user.id, username=username,
+                account_id=entry["account_id"], protocol=entry["protocol"],
+                enabled=bool(entry.get("enabled")),
+                settings=dict(entry.get("settings") or {}),
+            )
+            rotated_account = asyncio.run(driver.rotate_credentials(account))
+            asyncio.run(asyncio.to_thread(
+                runtime.users.upsert_core_account,
+                user_id=platform_user.id, core_id=core_id,
+                account_id=entry["account_id"], protocol=entry["protocol"],
+                enabled=bool(entry.get("enabled")),
+                settings=dict(rotated_account.settings)))
+            rotated.append(core_id)
+        except CapabilityNotSupportedError:
+            logger.info("revoke_sub: core '%s' does not support key rotation "
+                        "(account %s left unchanged)", core_id, entry.get("account_id"))
+        except Exception as exc:  # noqa: BLE001 — one core must not fail the rest
+            logger.warning("revoke_sub: rotating %s account %s failed: %s",
+                           core_id, entry.get("account_id"), exc)
+    return rotated
 
 
 @router.get(
@@ -598,7 +756,12 @@ def get_users(
                 grants = asyncio.run(provisioning.grants_of(runtime, u.username))
                 if grants:
                     u.core_access = grants  # ORM attr; serialized via response model
-            except Exception:  # noqa: BLE001 — listing must never 500 on grants
+            except Exception as exc:  # noqa: BLE001 — listing must never 500 on grants
+                # Issue #12: mark the row so the client can tell a read
+                # failure from "this user has no core grants" (null).
+                logger.warning("grant read failed for user %s: %s",
+                               getattr(u, "username", "?"), exc)
+                u.core_access_error = True
                 continue
 
     return {"users": users, "total": count}

@@ -69,7 +69,18 @@ class PortalSettings(BaseModel):
     """Panel-level portal settings; ``users.client_auth_mode`` overrides
     :attr:`client_auth_mode` per user when set."""
 
-    brand: str = "Zagros"
+    # Issue #10/#17: the portal brand used to be stuck at the stock "Zagros"
+    # default with no way to change it — white-label operators saw the vendor
+    # name on every subscription page. ``brand`` is the explicit portal
+    # override; None / blank means "inherit the white-label panel name from
+    # Settings → General (branding row)", falling back to "Zagros" only when
+    # nothing at all is configured.
+    brand: str = Field(default="Zagros", max_length=64)
+    # Derived from the white-label branding row (Settings → General) at read
+    # time; excluded from persistence and API responses. ``derived_brand`` is
+    # the panel name, ``powered_by`` the footer switch (None = stock = shown).
+    derived_brand: str | None = Field(default=None, exclude=True)
+    powered_by: bool | None = Field(default=None, exclude=True)
     portal_title: str = "اشتراک من"
     client_auth_mode: CoercedClientAuthMode = ClientAuthMode.SUBSCRIPTION_LINK
     app_downloads: list[AppDownload] = Field(default_factory=list)
@@ -99,6 +110,22 @@ class PortalSettings(BaseModel):
     # Selection is by name only — the renderer resolves it inside the managed
     # directory, so a settings value can never reach outside it.
     subscription_template: str | None = None
+
+    def effective_brand(self) -> str:
+        """The brand shown on portal pages (issue #10/#17).
+
+        Precedence: the explicit portal ``brand`` → the white-label panel
+        name (``branding.panel_name``) → the portal ``app_name`` → stock
+        "Zagros". A stored value equal to the stock default is treated as
+        "unset": rows saved before this fix persisted the built-in
+        ``brand="Zagros"`` default and must follow the white-label name too,
+        otherwise upgrading would never show the operator's brand.
+        """
+        for value in (self.brand, self.derived_brand, self.app_name):
+            name = (value or "").strip()
+            if name and name.lower() != "zagros":
+                return name
+        return "Zagros"
 
     def public_base_url(self) -> str | None:
         if self.public_domain:
@@ -174,6 +201,7 @@ class PortalSettings(BaseModel):
                 "subscription_template must be an uploaded .html/.htm file name")
         return self.model_copy(update={
             "app_name": (self.app_name or "Zagros").strip() or "Zagros",
+            "brand": (self.brand or "").strip() or "Zagros",
             "subscription_path": path,
             "subscription_url_prefix": prefix,
             "subscription_template": template,
@@ -238,6 +266,10 @@ class PortalPage(BaseModel):
     lang: str = "fa"
     direction: str = "rtl"
     user: PortalUserView
+    # "Powered by <brand>" footer — follows the white-label show_powered_by
+    # switch (None = stock behaviour = shown). False removes the vendor line
+    # from the rendered page entirely.
+    powered_by: bool = True
     sections: list[DeliverySection] = Field(default_factory=list)
     apps: list[AppDownload] = Field(default_factory=list)
     support_url: str | None = None

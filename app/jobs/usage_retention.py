@@ -19,11 +19,31 @@ f-usageretain-2: on top of the collapse, a HARD retention deletes rows older
 than ``USAGE_RECORDS_RETENTION_DAYS`` (default 90; ``0`` disables deletion)
 so the journal is bounded by policy, not by curiosity. Collapse runs first —
 a hard-deleted day is gone for good, a collapsed day keeps its daily sums.
+
+f-table-retention (issue #3 leftovers, v1.1.4): the same sweep now bounds the
+four audit/observation tables that grew forever. ``USAGE_RECORDS_COLLAPSE_DAYS=0``
+still disables the whole job (legacy contract); otherwise each table has its
+own horizon (``0`` disables that table only):
+
+* ``ip_activity``    — last_seen older than ``IP_ACTIVITY_RETENTION_DAYS``
+  (default 30). The monitoring page only shows currently-known source IPs;
+  a row untouched for a month is history.
+* ``ip_bans``        — bans that EXPIRED before the horizon
+  (``IP_BANS_RETENTION_DAYS``, default 30). Active bans are never touched.
+* ``audit_logs``     — entries older than ``AUDIT_LOG_RETENTION_DAYS``
+  (default 180 — a year would still grow without bound on busy panels).
+* ``refresh_tokens`` — rows that expired or were revoked before
+  ``REFRESH_TOKEN_RETENTION_DAYS`` (default 7). A dead token answers
+  "invalid" whether the row is present or gone (revoked rows carry no
+  successor, rotated rows only answer inside the 120 s rotation grace while
+  the successor is alive and unexpired), so deleting them changes no
+  authentication outcome — it only stops the table growing forever.
 """
 from __future__ import annotations
 
 import os
 import time
+from datetime import datetime, timedelta, timezone
 
 from app import logger, scheduler
 from app.persistence.models import UsageRecordModel
@@ -127,6 +147,8 @@ def run_usage_retention(session_factory=None) -> int:
 
     # ---- f-usageretain-2: hard retention (default 90 days) ---- #
     deleted = _apply_hard_retention(session_factory)
+    # ---- f-table-retention: audit/observation tables (issue #3) ---- #
+    _apply_table_retention(session_factory)
     return collapsed
 
 
@@ -166,6 +188,116 @@ def _apply_hard_retention(session_factory) -> int:
                     "%d day(s) (%.1fs)", deleted, days,
                     time.monotonic() - started)
     return deleted
+
+
+# --------------------------------------------------------------------- #
+# f-table-retention: the audit / observation tables that grew forever
+# --------------------------------------------------------------------- #
+
+#: table -> (env var, default days; 0 disables that table only)
+_TABLE_RETENTION: tuple[tuple[str, str, int], ...] = (
+    ("ip_activity", "IP_ACTIVITY_RETENTION_DAYS", 30),
+    ("ip_bans", "IP_BANS_RETENTION_DAYS", 30),
+    ("audit_logs", "AUDIT_LOG_RETENTION_DAYS", 180),
+    ("refresh_tokens", "REFRESH_TOKEN_RETENTION_DAYS", 7),
+)
+
+
+def _table_days(env_name: str, default: int) -> int:
+    raw = str(os.environ.get(env_name, "") or "").strip()
+    try:
+        return int(raw) if raw else default
+    except ValueError:
+        return default
+
+
+def _delete_batched(session_factory, model, pk_column, where, *,
+                    batch: int = 2000, max_batches: int = 100) -> int:
+    """DELETE rows matching ``where`` in bounded PK batches (portable:
+    ``DELETE ... LIMIT`` is not available on PostgreSQL/MySQL alike)."""
+    deleted = 0
+    with session_factory() as s:
+        for _ in range(max_batches):
+            keys = [row[0] for row in s.query(pk_column).filter(where).limit(batch).all()]
+            if not keys:
+                break
+            removed = (s.query(model).filter(pk_column.in_(keys))
+                       .delete(synchronize_session=False))
+            s.commit()
+            deleted += int(removed or 0)
+            if removed < batch:
+                break
+    return deleted
+
+
+def _apply_table_retention(session_factory) -> dict[str, int]:
+    """Bound the four unbounded audit/observation tables (issue #3).
+
+    Every table has its own horizon env (``0`` disables that table only).
+    Rows are deleted strictly by their last-observation timestamp, so an
+    in-progress record is never touched:
+
+    * ``ip_activity`` — by ``last_seen``; monitoring only shows live sources.
+    * ``ip_bans`` — by ``expires_at``: a ban that expired before the horizon
+      is history regardless of the ``active`` flag (the firewall projection
+      already ignores expired rows, and ``_expire_and_load`` only flips the
+      flag — a stopped ip_limits job must not pin rows forever).
+    * ``audit_logs`` — by ``at``.
+    * ``refresh_tokens`` — rows expired before the horizon OR revoked before
+      it; a dead token is rejected whether the row exists or not, so no
+      authentication outcome changes.
+    """
+    from app.persistence.models import (
+        AuditLogModel, IPActivityModel, IPBanModel, RefreshTokenModel,
+    )
+
+    now = datetime.now(timezone.utc)
+    results: dict[str, int] = {}
+    started = time.monotonic()
+
+    # --- ip_activity: last_seen < cutoff ------------------------------- #
+    days = _table_days("IP_ACTIVITY_RETENTION_DAYS", 30)
+    if days > 0:
+        cutoff = now - timedelta(days=days)
+        results["ip_activity"] = _delete_batched(
+            session_factory, IPActivityModel, IPActivityModel.id,
+            IPActivityModel.last_seen < cutoff)
+
+    # --- ip_bans: expires_at < cutoff ---------------------------------- #
+    days = _table_days("IP_BANS_RETENTION_DAYS", 30)
+    if days > 0:
+        cutoff = now - timedelta(days=days)
+        results["ip_bans"] = _delete_batched(
+            session_factory, IPBanModel, IPBanModel.id,
+            IPBanModel.expires_at < cutoff)
+
+    # --- audit_logs: at < cutoff --------------------------------------- #
+    days = _table_days("AUDIT_LOG_RETENTION_DAYS", 180)
+    if days > 0:
+        cutoff = now - timedelta(days=days)
+        results["audit_logs"] = _delete_batched(
+            session_factory, AuditLogModel, AuditLogModel.id,
+            AuditLogModel.at < cutoff)
+
+    # --- refresh_tokens: expired or long-revoked ----------------------- #
+    days = _table_days("REFRESH_TOKEN_RETENTION_DAYS", 7)
+    if days > 0:
+        cutoff = now - timedelta(days=days)
+        from sqlalchemy import or_, and_
+
+        results["refresh_tokens"] = _delete_batched(
+            session_factory, RefreshTokenModel, RefreshTokenModel.token_hash,
+            or_(RefreshTokenModel.expires_at < cutoff,
+                and_(RefreshTokenModel.revoked.is_(True),
+                     RefreshTokenModel.revoked_at.is_not(None),
+                     RefreshTokenModel.revoked_at < cutoff)))
+
+    removed = {name: count for name, count in results.items() if count}
+    if removed:
+        logger.info("usage retention: table sweep deleted %s (%.1fs)",
+                    ", ".join(f"{name}={count}" for name, count in removed.items()),
+                    time.monotonic() - started)
+    return results
 
 
 scheduler.add_job(run_usage_retention, 'interval',

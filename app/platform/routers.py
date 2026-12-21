@@ -506,20 +506,29 @@ async def activation_enrollment_page(ticket: str, request: Request,
     from app.utils.jwt import create_subscription_token
 
     lang = (accept_language or "fa").split(",")[0].strip()[:5] or "fa"
+    # Brand for both the page and the 410 expired page: the white-label
+    # operator name, never the vendor default (#10/#17).
+    try:
+        settings = await runtime.portal_settings.get_portal_settings()
+    except Exception:  # noqa: BLE001 — settings read must not break the page
+        settings = None
+    brand = settings.effective_brand() if settings is not None else "Zagros"
     try:
         preview = await _asyncio.to_thread(
             runtime.application_auth_repository.get_activation_preview,
             ticket)
     except ActivationTicketExpired:
         return HTMLResponse(
-            render_activation_expired_html(lang=lang), status_code=410)
+            render_activation_expired_html(brand=brand, lang=lang),
+            status_code=410)
     except ActivationTicketInvalid:
         raise HTTPException(404, "activation not found")
     user = await _asyncio.to_thread(
         runtime.users.get_user, preview["user_id"])
     if user is None or not getattr(user, "username", ""):
         raise HTTPException(404, "activation not found")
-    settings = await runtime.portal_settings.get_portal_settings()
+    if settings is None:
+        settings = await runtime.portal_settings.get_portal_settings()
     sub_token = create_subscription_token(user.username)
     shaped = canonical_subscription_url(sub_token)
     if "://" in shaped:
@@ -540,7 +549,7 @@ async def activation_enrollment_page(ticket: str, request: Request,
         app_name=preview["application_name"], username=user.username,
         subscription_url=sub_url, links=links, notes=notes,
         expires_at=preview["expires_at"].isoformat(timespec="minutes"),
-        brand=settings.brand or "Zagros", lang=lang))
+        brand=brand, lang=lang))
 
 
 @zagros_router.get("/zagros/{sub_path:path}/{token}", response_class=HTMLResponse)
@@ -707,7 +716,11 @@ async def _serve_subscription(runtime, user_id: int, request: Request,
 
     fmt = explicit_fmt or _format_for_ua(ua)
     if fmt in ("clash", "clash-meta", "meta", "stash", "yaml"):
-        body, _fmt_notes = to_clash_meta(links, notes)
+        try:
+            brand = (await runtime.portal_settings.get_portal_settings()).effective_brand()
+        except Exception:  # noqa: BLE001 — brand read must not break delivery
+            brand = "Zagros"
+        body, _fmt_notes = to_clash_meta(links, notes, brand=brand)
         return PlainTextResponse(
             body, media_type="text/yaml; charset=utf-8",
             headers={
@@ -857,6 +870,30 @@ async def canonical_subscription_url_by_username(
 # Admin: dashboard / studio / settings / migration
 # ---------------------------------------------------------------------- #
 
+def _legacy_owned_usernames(username: str) -> set[str]:
+    """Usernames whose legacy (Marzban-compat) owner is ``username``.
+
+    This is the owner link every user API writes; the platform projection's
+    ``users.admin_id`` is only set once a platform mirror row exists.
+    Never raises — an unreadable legacy engine scopes to nothing.
+    """
+    try:
+        from app.db import GetDB
+        from app.db.models import Admin as LegacyAdmin, User as LegacyUser
+
+        with GetDB() as db:
+            owner_id = db.query(LegacyAdmin.id).filter(
+                LegacyAdmin.username == username).scalar()
+            if owner_id is None:
+                return set()
+            return {name for (name,) in db.query(LegacyUser.username).filter(
+                LegacyUser.admin_id == owner_id)}
+    except Exception as exc:  # noqa: BLE001 — scoping must never 500
+        logger.warning("reseller snapshot: legacy owner lookup failed for "
+                       "%r: %s", username, exc)
+        return set()
+
+
 @zagros_admin_router.get("/dashboard/snapshot")
 async def dashboard_snapshot(runtime=Depends(get_runtime)):
     admin = _current_admin.get()
@@ -870,14 +907,32 @@ async def dashboard_snapshot(runtime=Depends(get_runtime)):
     # counts, their users' usage, and their own quota alerts; everything
     # infrastructure-shaped is dropped.
     from datetime import timedelta, timezone
-    from sqlalchemy import func, select
+    from sqlalchemy import false, func, or_, select
     from app.adminapi.dashboard import DeploymentStatusView
-    from app.persistence.models import UserModel, UserUsageModel
+    from app.persistence.models import AdminModel, UserModel, UserUsageModel
 
     def _scoped():
         cutoff = datetime.now(timezone.utc) - timedelta(seconds=90)
+        # The guard publishes the Marzban-compat ``Admin`` model, which has
+        # NO ``id`` attribute: ``admin.id`` raised AttributeError and every
+        # non-sudo Overview answered 500 (v1.1.4 field report). Ownership is
+        # resolved by username instead — the platform mirror row when it
+        # exists, PLUS the legacy owner link, which is the authoritative one
+        # (platform ``users.admin_id`` stays NULL until a mirror row exists,
+        # so the platform link alone showed resellers 0 users).
+        username = getattr(admin, "username", None)
+        platform_id = getattr(admin, "id", None)
+        legacy_names = _legacy_owned_usernames(username) if username else set()
         with runtime.session_factory() as s:
-            own = UserModel.admin_id == admin.id
+            if platform_id is None and username:
+                platform_id = s.scalar(select(AdminModel.id).where(
+                    AdminModel.username == username))
+            clauses = []
+            if platform_id is not None:
+                clauses.append(UserModel.admin_id == platform_id)
+            if legacy_names:
+                clauses.append(UserModel.username.in_(sorted(legacy_names)))
+            own = or_(*clauses) if clauses else false()
             total = s.scalar(select(func.count(UserModel.id)).where(own)) or 0
             active = s.scalar(select(func.count(UserModel.id)).where(
                 own, UserModel.status == "active")) or 0
@@ -959,6 +1014,28 @@ async def core_suggest_port(core_id: str, runtime=Depends(get_runtime)):
     return {"port": suggest_port(excluded)}
 
 
+@zagros_admin_router.post("/utils/vlessenc")
+async def utils_vlessenc_generate(body: dict | None = None):
+    """Mint a VLESS-native encryption (vlessenc) keypair for the wizard.
+
+    Mirrors 3x-ui's "generate auth" button: the inbound stores the PRIVATE
+    ``decryption`` string, every client receives the derived PUBLIC
+    ``encryption`` string. Pure-Python (x25519 via app.crypto, ML-KEM-768
+    via cryptography) — the panel never shells out to the xray binary.
+    """
+    from app.studio import vlessenc
+
+    payload = body or {}
+    kind = str(payload.get("kind") or "x25519").strip().lower()
+    mode = payload.get("mode") or "native"
+    seconds = payload.get("seconds")
+    try:
+        pair = vlessenc.generate_pair(kind, mode=str(mode), seconds=seconds)
+    except vlessenc.VlessEncryptionError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return pair
+
+
 class StudioPatchBody(BaseModel):
     operations: list[PatchOperation]
 
@@ -1005,9 +1082,15 @@ async def _cascade_grants(runtime, core_id: str) -> None:
     """Item 6: an applied document may have REMOVED inbounds — cascade the
     change into materialized grants (prune dangling tags / revoke empty
     accounts) so a later User Edit can never die on a ghost tag. Runs AFTER
-    the document persisted (the catalog reads the store)."""
+    the document persisted (the catalog reads the store).
+
+    Issue #13: a document that ADDED inbounds must not silently grant the
+    new tag to every user of its protocol (unpermitted admins' users, and
+    users with an explicit selection, included) — the exclusion sweep runs
+    here too, right after the add is visible in the catalog."""
     try:
         from app.platform.provisioning import (
+            apply_new_inbound_exclusions,
             reconcile_accounts_after_inbound_change,
         )
 
@@ -1016,6 +1099,16 @@ async def _cascade_grants(runtime, core_id: str) -> None:
             logger.info("studio apply on %s — grant cascade: %s", core_id, report)
     except Exception as exc:  # noqa: BLE001 — never mask a successful apply
         logger.warning("post-apply grant cascade failed on %s: %s", core_id, exc)
+    try:
+        from app.platform.provisioning import apply_new_inbound_exclusions
+
+        exclusions = await apply_new_inbound_exclusions(runtime, core_id)
+        if exclusions.get("users"):
+            logger.info("studio apply on %s — new-inbound exclusions: %s",
+                        core_id, exclusions)
+    except Exception as exc:  # noqa: BLE001 — never mask a successful apply
+        logger.warning("post-apply new-inbound exclusion sweep failed on %s: %s",
+                       core_id, exc)
 
 
 def _studio_error(exc: StudioError) -> HTTPException:

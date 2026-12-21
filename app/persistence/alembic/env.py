@@ -65,6 +65,17 @@ def _ensure_wide_revision_column(connection) -> None:
     stamp and in-transaction backfills uncommitted on re-upgrades (the
     v1.1.1 release gate caught real databases migrating without a stamped
     version). sqlite ignores lengths, so there is nothing to do there.
+
+    v1.1.5 field report: the same reflection leak bit mysql/postgres when
+    the column was ALREADY wide — ``sa.inspect`` autobegins a transaction
+    on the connection, and the early ``return`` left it open. Alembic then
+    saw an "external transaction" (``connection.in_transaction()`` is
+    true), turned ``begin_transaction()`` into a no-op and never committed
+    its own version stamp: the migration's DDL was applied (MySQL DDL
+    auto-commits) but ``alembic_version`` stayed on the old revision, so
+    every boot re-ran the last migration and ``db-check`` never reported
+    ``up_to_date``. The ``finally`` below closes whatever the reflection
+    opened on every return path.
     """
     if connection.dialect.name == "sqlite":
         return
@@ -78,31 +89,37 @@ def _ensure_wide_revision_column(connection) -> None:
         except Exception:  # noqa: BLE001 — sqlite driver differences
             pass
 
-    inspector = sa.inspect(connection)
-    if "alembic_version" not in inspector.get_table_names():
-        connection.execute(sa.text(
-            "CREATE TABLE alembic_version ("
-            "version_num VARCHAR(255) NOT NULL, "
-            "CONSTRAINT alembic_version_pkc PRIMARY KEY (version_num))"))
+    try:
+        inspector = sa.inspect(connection)
+        if "alembic_version" not in inspector.get_table_names():
+            connection.execute(sa.text(
+                "CREATE TABLE alembic_version ("
+                "version_num VARCHAR(255) NOT NULL, "
+                "CONSTRAINT alembic_version_pkc PRIMARY KEY (version_num))"))
+            _commit()
+            return
+        column = next((c for c in inspector.get_columns("alembic_version")
+                       if c["name"] == "version_num"), None)
+        length = getattr((column or {}).get("type"), "length", None) or 0
+        if not length or length >= 255:
+            return
+        dialect = connection.dialect.name
+        if dialect == "postgresql":
+            connection.execute(sa.text(
+                "ALTER TABLE alembic_version ALTER COLUMN version_num "
+                "TYPE VARCHAR(255)"))
+            _commit()
+        elif dialect in ("mysql", "mariadb"):
+            connection.execute(sa.text(
+                "ALTER TABLE alembic_version MODIFY version_num "
+                "VARCHAR(255) NOT NULL"))
+            _commit()
+        # sqlite ignores lengths — nothing to do.
+    finally:
+        # The reflection above autobegins a transaction; leaving it open
+        # makes alembic treat the connection as externally transactional
+        # and skip committing the version stamp (see the docstring).
         _commit()
-        return
-    column = next((c for c in inspector.get_columns("alembic_version")
-                   if c["name"] == "version_num"), None)
-    length = getattr((column or {}).get("type"), "length", None) or 0
-    if not length or length >= 255:
-        return
-    dialect = connection.dialect.name
-    if dialect == "postgresql":
-        connection.execute(sa.text(
-            "ALTER TABLE alembic_version ALTER COLUMN version_num "
-            "TYPE VARCHAR(255)"))
-        _commit()
-    elif dialect in ("mysql", "mariadb"):
-        connection.execute(sa.text(
-            "ALTER TABLE alembic_version MODIFY version_num "
-            "VARCHAR(255) NOT NULL"))
-        _commit()
-    # sqlite ignores lengths — nothing to do.
 
 
 def run_migrations_online() -> None:

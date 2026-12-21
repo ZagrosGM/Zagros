@@ -23,12 +23,40 @@ interface WizardField {
   /** schema-driven UX grouping: which
    *  panel the field belongs to — the stepper renders groups, not a flat
    *  wall. "headers" joins for the transport verb/header depth. */
-  section?: "general" | "transport" | "headers" | "tls" | "reality" | "certificate" | "advanced";
+  section?: "general" | "transport" | "headers" | "tls" | "reality" | "certificate"
+    | "sockopt" | "sniffing" | "allocate" | "advanced";
   /** {sibling key: allowed values} — the field applies (is shown AND
    *  submitted) only while every listed sibling holds an allowed value,
    *  e.g. the RAW/TCP camouflage facts only under header_type = http. */
   depends_on?: Record<string, string[]>;
 }
+/** f-wizarddepth: the field wall is grouped into panes (the same shape the
+ *  upstream panels use): stream/transport depth, the security stack, what the
+ *  listener sniffs, and everything else. A pane with no field for the current
+ *  cell is simply not offered. */
+const WIZARD_PANES = [
+  { id: "stream", label: "wizard.stream" },
+  { id: "security", label: "wizard.security" },
+  { id: "sniffing", label: "wizard.sniffing" },
+  { id: "advanced", label: "wizard.advanced" },
+] as const;
+type WizardPane = (typeof WIZARD_PANES)[number]["id"];
+const WIZARD_PANE_SECTIONS: Record<WizardPane, readonly string[]> = {
+  // sockopt/allocate are stream-level knobs in xray (streamSettings.sockopt,
+  // inbound.allocate) — they live with the transport, not under "advanced"
+  stream: ["general", "transport", "headers", "sockopt", "allocate"],
+  security: ["tls", "reality", "certificate"],
+  sniffing: ["sniffing"],
+  advanced: ["advanced"],
+};
+const WIZARD_TAB_SECTIONS = [
+  "general", "transport", "headers", "sockopt", "allocate",
+  "tls", "reality", "certificate", "sniffing", "advanced",
+] as const;
+/** transports whose listener can read the PROXY-protocol header pair with a
+ *  real client IP (xray honours trustedXForwardedFor only there) */
+const XFF_TRANSPORTS = new Set(["ws", "httpupgrade", "xhttp"]);
+
 interface WizardSecurity { id: string; label: string; fields: WizardField[] }
 interface WizardTransport { id: string; label: string; securities: WizardSecurity[] }
 interface WizardProtocol {
@@ -226,6 +254,7 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
   // wizard draws fresh, and a displayed suggestion never shuffles mid-edit.
   const [dialogSeed] = useState(() => Date.now());
   const [fields, setFields] = useState<Record<string, string | string[]>>({});
+  const [tab, setTab] = useState<WizardPane>("stream");
   const [touched, setTouched] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -246,6 +275,20 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
     staleTime: 60000,
   });
   const [certRef, setCertRef] = useState("");
+  // VLESS-native encryption (vlessenc) key material: the generate button
+  // mints a server PRIVATE decryption string plus the derived client
+  // PUBLIC encryption mirror in one round (same pair the xray `vlessenc`
+  // CLI prints) — the inbound row stores both, links read encryption.
+  const [vlessKind, setVlessKind] = useState<"x25519" | "mlkem768">("x25519");
+  const vlessGen = useMutation({
+    mutationFn: () => api.post<{ decryption: string; encryption: string }>(
+      "/zagros/utils/vlessenc", { kind: vlessKind, mode: "native" }),
+    onSuccess: (pair) => {
+      setFields((cur) => ({ ...cur, decryption: pair.decryption, encryption: pair.encryption }));
+      toast.ok("VLESS keys generated");
+    },
+    onError: (e) => toast.error(e instanceof ApiError ? e.message : t("common.error")),
+  });
 
   //: host-aware random port suggestion — re-keyed per
   // protocol (fresh suggestion per selection) and per dialog lifetime
@@ -472,6 +515,15 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
     }
   };
 
+  // A cell with ONE security option is not a decision: socks/http/dokodemo are
+  // local proxies whose only security layer is "none" (the old matrix offered
+  // TLS there, which built a listener no client could talk to). Skipping the
+  // step keeps the wizard honest instead of showing a one-option screen.
+  const onlyOneSecurity = (effTransport?.securities?.length ?? 0) <= 1;
+  useEffect(() => {
+    if (step === 2 && onlyOneSecurity) setStep(3);
+  }, [step, onlyOneSecurity]);
+
   const stepNames = ["choose protocol", "transport", "security", "details & review"];
   const formInvalid = missingRequired.length > 0 || Object.keys(fieldErrors).length > 0;
   // Edit keeps its own tag (replace-in-place); Create/Clone need a fresh one
@@ -619,7 +671,39 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
              Certificate / Advanced. A protocol renders only the groups its
              cell actually carries; certificate fields follow the chosen
              certificate source mode (item 6). */}
-          {effSecurity && (["general", "transport", "headers", "tls", "reality", "certificate", "advanced"] as const).map((sec) => {
+          {/* the trusted-XFF fact is transport-bound in xray: warn where the
+              header would be accepted and then ignored (the backend refuses to
+              save it there, this is the reason shown before the round-trip) */}
+          {effSecurity && Boolean(fields.sockopt_trusted_xff) && effTransport
+            && !XFF_TRANSPORTS.has(effTransport.id) && (
+            <p role="alert" className="rounded-xl bg-warn-soft px-3 py-2 text-[11.5px] leading-5 text-warn">
+              {t("wizard.xffWarn")}
+            </p>
+          )}
+          {effSecurity && (
+            <div className="flex flex-wrap gap-1 rounded-xl border border-border p-1"
+              role="tablist" aria-label={t("wizard sections")}>
+              {WIZARD_PANES.map((pane) => {
+                const count = effSecurity.fields.filter(
+                  (f) => fieldVisible(f) && (WIZARD_PANE_SECTIONS[pane.id] as readonly string[])
+                    .includes(f.section ?? "advanced"),
+                ).length;
+                return (
+                  <button key={pane.id} role="tab" aria-selected={tab === pane.id}
+                    onClick={() => setTab(pane.id)}
+                    className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                      tab === pane.id ? "bg-brand-soft text-brand" : "text-content-3 hover:text-content-2"}`}>
+                    {t(pane.label)}
+                    {count > 0 && (
+                      <span className={`rounded-full px-1.5 text-[10px] ${tab === pane.id ? "bg-brand/20" : "bg-surface-2 text-content-3"}`}>{count}</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {effSecurity && WIZARD_TAB_SECTIONS.map((sec) => {
+            if (!(WIZARD_PANE_SECTIONS[tab] as readonly string[]).includes(sec)) return null;
             const groupFields = effSecurity.fields.filter((f) => {
               if ((f.section ?? "advanced") !== sec || !fieldVisible(f)) return false;
               if (CERT_KEYS.has(f.key)) {
@@ -636,7 +720,8 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
             const titles: Record<string, string> = {
               general: "General", transport: "Transport / Network", headers: "Headers",
               tls: "TLS / Security", reality: "REALITY", certificate: "Certificate",
-              advanced: "Advanced",
+              sockopt: "Socket options (sockopt)", sniffing: "Sniffing",
+              allocate: "Buffering (allocate)", advanced: "Advanced",
             };
             return (
             <div key={sec} data-wizard-section={sec}
@@ -725,6 +810,28 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
                           </button>
                         );
                       })}
+                    </div>
+                  ) : f.key === "decryption" ? (
+                    <div className="flex min-w-0 flex-wrap items-center gap-2" data-vlessenc-generator="decryption">
+                      <Input type="text" autoComplete="off"
+                        placeholder={f.placeholder}
+                        value={(fields[f.key] as string) ?? String(f.default ?? "")}
+                        onChange={(e) => setFields({ ...fields, [f.key]: e.target.value })}
+                        onBlur={mark} dir="ltr" invalid={showErr}
+                        className="min-w-0 flex-1 font-mono text-[11px]" />
+                      <Select className="w-auto"
+                        aria-label={t("vless.keyType")}
+                        value={vlessKind}
+                        onChange={(e) => setVlessKind(e.target.value as "x25519" | "mlkem768")}>
+                        <option value="x25519">x25519</option>
+                        <option value="mlkem768">ML-KEM-768</option>
+                      </Select>
+                      <Button type="button" variant="secondary" size="sm"
+                        disabled={vlessGen.isPending}
+                        title={t("vless.generateHint")}
+                        onClick={() => vlessGen.mutate()}>
+                        {vlessGen.isPending ? t("vless.generating") : t("vless.generate")}
+                      </Button>
                     </div>
                   ) : f.key === "ipsec_psk" ? (
                     <div className="flex min-w-0 items-center gap-2" data-generated-secret="ipsec_psk">

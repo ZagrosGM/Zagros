@@ -169,17 +169,269 @@ SINGBOX_TCP_HTTP_FIELDS = [
 SINGBOX_TCP_HTTP_DEFAULTS = {
     f["key"]: f.get("default") for f in SINGBOX_TCP_HTTP_FIELDS if f.get("depends_on")
 }
-XHTTP_FIELDS = [_f("path", "XHTTP path", placeholder="/xh", default="/xh", section="transport"),
-                _f("host", "Host header", placeholder="cdn.example.com", section="transport"),
-                _f("mode", "mode", "select", options=["auto", "packet-up", "stream-up", "stream-one"],
-                   default="auto", section="transport")]
+# XHTTP (SplitHTTP) — the full field set xray-core's SplitHTTPConfig accepts
+# (verified against Xray 26.3.27 + 26.11.9 `run -test`: every key below maps
+# 1:1 into streamSettings.xhttpSettings; visibility follows the upstream
+# panel's XhttpForm so a field is offered only in the mode/placement where
+# xray actually honors it). Ranges are kept as strings ("100-1000") because
+# xray's Int32Range parses either a range string or a plain integer.
+_XHTTP_MODE = {"mode": ["auto", "packet-up"]}
+_XHTTP_STREAM_UP = {"mode": ["stream-up"]}
+_XHTTP_PACKET_UP = {"mode": ["packet-up"]}
+_XHTTP_OBFS = {"xPaddingObfsMode": ["true"]}
+_XHTTP_SESSION_NON_PATH = {"sessionIDPlacement": ["header", "cookie", "query"]}
+_XHTTP_SEQ_NON_PATH = {"seqPlacement": ["header", "cookie", "query"]}
+_XHTTP_UPLINK_NON_BODY = {"uplinkDataPlacement": ["auto", "header", "cookie"]}
+XHTTP_FIELDS = [
+    _f("path", "XHTTP path", placeholder="/xh", default="/xh", section="transport"),
+    _f("host", "Host header", placeholder="cdn.example.com", section="transport"),
+    _f("mode", "mode", "select", options=["auto", "packet-up", "stream-up", "stream-one"],
+       default="auto", section="transport"),
+    _f("headers", "extra headers (one 'Name: value' per line)", "textarea",
+       placeholder="X-Token: abc\nX-Forwarded-For: 1.2.3.4", section="headers",
+       help="client-side HTTP headers for the xhttp requests (the Host field above "
+            "always wins; a Host line here is refused)"),
+    # --- upload shaping (auto / packet-up / stream-up) ---
+    _f("scMaxEachPostBytes", "max upload size per POST (bytes or range)",
+       placeholder="1000000", section="transport", depends_on=_XHTTP_MODE,
+       help="scMaxEachPostBytes — default 1000000"),
+    _f("scMaxBufferedPosts", "max buffered upload posts", "int", placeholder="30",
+       section="transport", depends_on={"mode": ["auto", "packet-up", "stream-up"]},
+       help="scMaxBufferedPosts — upstream default 30"),
+    _f("scMinPostsIntervalMs", "min upload interval (ms or range)",
+       placeholder="e.g. 50-150", section="transport", depends_on=_XHTTP_MODE,
+       help="scMinPostsIntervalMs — upstream default 30"),
+    _f("scStreamUpServerSecs", "stream-up server keep-alive (secs or range)",
+       placeholder="20-80", section="transport", depends_on=_XHTTP_STREAM_UP),
+    _f("serverMaxHeaderBytes", "max header bytes (server)", "int", placeholder="0 (default)",
+       section="transport", help="serverMaxHeaderBytes — must be >= 0"),
+    _f("xPaddingBytes", "padding bytes (range or int)", placeholder="100-1000",
+       default="100-1000", section="transport",
+       help="xPaddingBytes — a zero/negative range is refused by xray"),
+    # --- padding obfuscation ---
+    _f("xPaddingObfsMode", "padding obfuscation mode", "bool", default=False,
+       section="advanced", help="xPaddingObfsMode"),
+    _f("xPaddingKey", "padding key", placeholder="x_padding", section="advanced",
+       depends_on=_XHTTP_OBFS),
+    _f("xPaddingHeader", "padding header", placeholder="X-Padding", section="advanced",
+       depends_on=_XHTTP_OBFS),
+    _f("xPaddingPlacement", "padding placement", "select",
+       options=["", "queryInHeader", "header", "cookie", "query"], default="",
+       section="advanced", depends_on=_XHTTP_OBFS,
+       help="default queryInHeader"),
+    _f("xPaddingMethod", "padding method", "select",
+       options=["", "repeat-x", "tokenish"], default="", section="advanced",
+       depends_on=_XHTTP_OBFS, help="default repeat-x"),
+    # --- session / sequence placement ---
+    _f("sessionIDPlacement", "session ID placement", "select",
+       options=["", "path", "header", "cookie", "query"], default="",
+       section="advanced", help="default path (xray #6258 renamed it from sessionPlacement)"),
+    _f("sessionIDKey", "session ID key", placeholder="x_session", section="advanced",
+       depends_on=_XHTTP_SESSION_NON_PATH, help="default x_session / X-Session"),
+    _f("sessionIDTable", "session ID table", placeholder="Base62", section="advanced",
+       help="predefined name (ALPHABET, Alphabet, BASE36, Base62, HEX, alphabet, "
+            "base36, hex, number) or a literal ASCII charset"),
+    _f("sessionIDLength", "session ID length (range)", placeholder="8-16", section="advanced",
+       help="sessionIDLength — only honored with sessionIDTable (e.g. 8-16)"),
+    _f("seqPlacement", "sequence placement", "select",
+       options=["", "path", "header", "cookie", "query"], default="",
+       section="advanced", help="default path"),
+    _f("seqKey", "sequence key", placeholder="x_seq", section="advanced",
+       depends_on=_XHTTP_SEQ_NON_PATH, help="default x_seq / X-Seq"),
+    _f("uplinkDataPlacement", "uplink data placement", "select",
+       options=["", "auto", "body", "header", "cookie"], default="",
+       section="advanced",
+       help="default auto; header/cookie only in packet-up mode"),
+    _f("uplinkDataKey", "uplink data key", placeholder="x_data", section="advanced",
+       depends_on=_XHTTP_UPLINK_NON_BODY, help="default x_data / X-Data"),
+    _f("uplinkChunkSize", "uplink chunk size (range or int)", placeholder="512-1024",
+       section="advanced", depends_on=_XHTTP_UPLINK_NON_BODY),
+    _f("uplinkHTTPMethod", "uplink HTTP method", "select",
+       options=["", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "GET", "HEAD"],
+       default="", section="advanced",
+       help="default POST; GET/HEAD only in packet-up mode"),
+    _f("noSSEHeader", "no SSE header", "bool", default=False, section="advanced"),
+    _f("noGRPCHeader", "no gRPC header", "bool", default=False, section="advanced",
+       depends_on={"mode": ["auto", "stream-up", "stream-one"]}),
+    # --- XMUX connection multiplexing ---
+    _f("xmux_maxConcurrency", "XMUX max concurrency (range)", placeholder="16-32",
+       section="advanced", help="xmux.maxConcurrency — conflicts with maxConnections"),
+    _f("xmux_maxConnections", "XMUX max connections (range)", placeholder="0",
+       section="advanced", help="xmux.maxConnections — conflicts with maxConcurrency"),
+    _f("xmux_cMaxReuseTimes", "XMUX max reuse times (range)", placeholder="0",
+       section="advanced"),
+    _f("xmux_hMaxRequestTimes", "XMUX max request times (range)", placeholder="600-900",
+       section="advanced"),
+    _f("xmux_hMaxReusableSecs", "XMUX max reusable secs (range)", placeholder="1800-3000",
+       section="advanced"),
+    _f("xmux_hKeepAlivePeriod", "XMUX keep-alive period (secs)", "int", placeholder="0",
+       section="advanced"),
+]
 H2_FIELDS = [_f("path", "HTTP/2 path", placeholder="/h2", default="/h2", section="transport"),
              _f("host", "HTTP/2 host", placeholder="cdn.example.com", section="transport")]
-MKCP_FIELDS = [_f("mtu", "MTU", "int", default=1350, placeholder="1350", section="transport"),
-               _f("tti", "TTI (ms)", "int", default=50, placeholder="50", section="transport"),
-               _f("congestion", "congestion control", "bool", default=False, section="transport",
-                  help="Header/seed were removed upstream (migrated to finalmask); "
-                       "this is the pure mKCP UDP transport.")]
+MKCP_FIELDS = [
+    _f("mtu", "MTU", "int", default=1350, placeholder="1350", section="transport"),
+    _f("tti", "TTI (ms)", "int", default=50, placeholder="50", section="transport"),
+    _f("congestion", "congestion control", "bool", default=False, section="transport",
+       help="Header/seed were removed upstream (migrated to finalmask); "
+            "this is the pure mKCP UDP transport."),
+    # tuning levers xray's KCPConfig still honours (verified with
+    # `xray run -test` on 26.11.9: every key below is accepted)
+    _f("uplinkCapacity", "uplink capacity (MB/s)", "int", default=5, placeholder="5",
+       section="transport", help="kcpSettings.uplinkCapacity — server send buffer capacity"),
+    _f("downlinkCapacity", "downlink capacity (MB/s)", "int", default=20, placeholder="20",
+       section="transport"),
+    _f("readBufferSize", "read buffer size (MB)", "int", default=2, placeholder="2",
+       section="transport"),
+    _f("writeBufferSize", "write buffer size (MB)", "int", default=2, placeholder="2",
+       section="transport"),
+    _f("cwndMultiplier", "cwnd multiplier", "int", default=1, placeholder="1",
+       section="transport"),
+    _f("maxSendingWindow", "max sending window", "int", default=2097152,
+       placeholder="2097152", section="transport"),
+]
+# WebSocket heartbeat + early data. `heartbeatPeriod` is a REAL server-side
+# keep-alive (xray sends a ping frame every N seconds) AND it is projected to
+# the share links (app/xray/config.py → subscription builder), so the clients
+# keep the same cadence — setting it here changes behaviour on both ends.
+WS_HEARTBEAT_FIELDS = [
+    _f("heartbeatPeriod", "heartbeat period (secs, 0 = off)", "int", default=0,
+       placeholder="0", section="transport",
+       help="wsSettings.heartbeatPeriod — the server pings idle connections so "
+            "CDNs/proxies do not drop them; clients receive the same value in "
+            "their share link."),
+]
+# gRPC server-side health/keep-alive levers (xray grpcSettings).
+GRPC_SERVER_EXTRA = [
+    _f("idle_timeout", "idle timeout (secs, 0 = disabled)", "int", placeholder="60",
+       section="transport", help="grpcSettings.idle_timeout"),
+    _f("health_check_timeout", "health check timeout (secs)", "int", placeholder="20",
+       section="transport", help="grpcSettings.health_check_timeout"),
+    _f("permit_without_stream", "permit without stream", "bool", default=False,
+       section="transport", help="grpcSettings.permit_without_stream — keep the "
+            "connection alive while no RPC stream is open"),
+    _f("initial_windows_size", "initial windows size (bytes)", "int", placeholder="4194304",
+       section="transport", help="grpcSettings.initial_windows_size — HTTP/2 flow "
+            "control window; raise it for high-BDP links"),
+]
+# PROXY protocol (L4 balancers: HAProxy/nginx stream/Cloudflare Spectrum).
+# xray reads it from streamSettings.sockopt.acceptProxyProtocol, which is why
+# ONE field covers every transport that can sit behind a TCP load balancer.
+PROXY_PROTOCOL_FIELD = _f(
+    "accept_proxy_protocol", "accept PROXY protocol", "bool", default=False,
+    section="transport",
+    help="streamSettings.sockopt.acceptProxyProtocol — only enable it behind a "
+         "balancer that really sends the PROXY v1/v2 header (HAProxy, nginx "
+         "stream, Cloudflare Spectrum); a direct client would be rejected.")
+
+# --------------------------------------------------------------------- #
+# streamSettings.sockopt — the kernel-level knobs the operator asked for
+# (mark, TCP fast-open/congestion/keep-alive, spoofed-client-IP handling,
+# custom setsockopt values). Every key was verified against Xray 26.11.9
+# (`xray run -test`): the binary ACCEPTS all of them on an inbound; the ones
+# that only mean something on specific transports are validated by the
+# translator instead of being silently dropped.
+# --------------------------------------------------------------------- #
+SOCKOPT_FIELDS = [
+    _f("sockopt_mark", "route mark (fwmark)", "int", placeholder="0", section="sockopt",
+       help="sockopt.mark — marks the listener's packets for policy routing"),
+    _f("sockopt_tcp_fast_open", "TCP fast open", "bool", default=False, section="sockopt",
+       help="sockopt.tcpFastOpen"),
+    _f("sockopt_tcp_fast_open_queue", "TFO queue length", "int", placeholder="",
+       section="sockopt", depends_on={"sockopt_tcp_fast_open": ["true"]},
+       help="sockopt.tcpFastOpenQueue"),
+    _f("sockopt_tcp_no_delay", "TCP no delay (Nagle off)", "bool", default=False,
+       section="sockopt", help="sockopt.tcpNoDelay"),
+    _f("sockopt_tcp_mptcp", "TCP MPTCP", "bool", default=False, section="sockopt",
+       help="sockopt.tcpMptcp — multipath TCP, needs a kernel with MPTCP support"),
+    _f("sockopt_tcp_keep_alive_idle", "TCP keep-alive idle (secs)", "int", placeholder="",
+       section="sockopt", help="sockopt.tcpKeepAliveIdle"),
+    _f("sockopt_tcp_keep_alive_interval", "TCP keep-alive interval (secs)", "int",
+       placeholder="", section="sockopt", help="sockopt.tcpKeepAliveInterval"),
+    _f("sockopt_tcp_user_timeout", "TCP user timeout (ms)", "int", placeholder="",
+       section="sockopt", help="sockopt.tcpUserTimeout"),
+    _f("sockopt_tcp_congestion", "TCP congestion control", "select",
+       options=["", "bbr", "cubic", "reno"], default="", section="sockopt",
+       help="sockopt.tcpCongestion — needs the module on the host (bbr ships with "
+            "modern kernels)"),
+    _f("sockopt_tcp_window_clamp", "TCP window clamp", "int", placeholder="",
+       section="sockopt", help="sockopt.tcpWindowClamp"),
+    _f("sockopt_tcp_max_seg", "TCP max segment size", "int", placeholder="",
+       section="sockopt", help="sockopt.tcpMaxSeg"),
+    _f("sockopt_penetrate", "penetrate (force direct, ignore transparent proxy)",
+       "bool", default=False, section="sockopt", help="sockopt.penetrate"),
+    _f("sockopt_v6only", "IPv6 only", "bool", default=False, section="sockopt",
+       help="sockopt.v6only — refuse IPv4-mapped sockets on a dual-stack listener"),
+    _f("sockopt_domain_strategy", "domain strategy", "select",
+       options=["", "AsIs", "UseIP", "UseIPv4", "UseIPv6", "UseIPv4v6"], default="",
+       section="sockopt", help="sockopt.domainStrategy — how the listener resolves "
+            "the destinations it dials itself"),
+    _f("sockopt_tproxy", "transparent proxy mode", "select",
+       options=["", "off", "redirect", "tproxy"], default="", section="sockopt",
+       help="sockopt.tproxy — only for a listener fed by iptables REDIRECT/TPROXY"),
+    _f("sockopt_interface", "bind outbound to interface", "string", placeholder="eth0",
+       section="sockopt", help="sockopt.interface"),
+    _f("sockopt_bind_address", "local bind address", "string", placeholder="0.0.0.0",
+       section="sockopt", help="sockopt.bindAddress"),
+    _f("sockopt_trusted_xff", "trusted X-Forwarded-For headers (one per line)",
+       "textarea", section="sockopt",
+       placeholder="CF-Connecting-IP\nX-Real-IP",
+       help="sockopt.trustedXForwardedFor — the real client IP is taken from these "
+            "headers. Honoured on WebSocket, HTTPUpgrade and XHTTP only (xray "
+            "ignores it on other transports, and the wizard refuses it there)."),
+    _f("sockopt_custom", "custom setsockopt values (one 'level:opt:value' per line)",
+       "textarea", section="sockopt", placeholder="6:19:1   # IP_TOS / SO_MARK style",
+       help="sockopt.customSockopt — every entry becomes "
+            "{\"type\":\"int\",\"system\":\"linux\",\"level\":L,\"opt\":O,\"value\":V} "
+            "(all three are strings in xray's schema)."),
+]
+
+# Transport-agnostic half of the sockopt library — the ONLY part a UDP
+# transport (mKCP) can honour: a TCP congestion/keep-alive knob on a KCP
+# listener would be accepted by the binary and change nothing.
+_SOCKOPT_GENERIC = [
+    field for field in SOCKOPT_FIELDS
+    if field["key"] in {"sockopt_mark", "sockopt_penetrate", "sockopt_v6only",
+                        "sockopt_domain_strategy", "sockopt_interface",
+                        "sockopt_bind_address", "sockopt_custom"}
+]
+
+# --------------------------------------------------------------------- #
+# sniffing: what the listener inspects to learn the destination domain
+# --------------------------------------------------------------------- #
+SNIFFING_FIELDS = [
+    _f("sniffing_enabled", "sniff traffic", "bool", default=True, section="sniffing",
+       help="inbound.sniffing.enabled"),
+    _f("dest_override", "destination override", "multiselect",
+       options=["http", "tls", "quic", "fakedns"], default=["http", "tls", "quic"],
+       section="sniffing", depends_on={"sniffing_enabled": ["true"]},
+       help="sniffing.destOverride — which protocols may rewrite the target "
+            "address (this is what makes domain routing work)"),
+    _f("sniffing_route_only", "route only", "bool", default=True, section="sniffing",
+       depends_on={"sniffing_enabled": ["true"]},
+       help="sniffing.routeOnly — use the sniffed domain for ROUTING but keep the "
+            "original destination for the connection (safest; turn it off only if "
+            "you want the sniffed address to be dialed)"),
+    _f("sniffing_metadata_only", "metadata only", "bool", default=False,
+       section="sniffing", depends_on={"sniffing_enabled": ["true"]},
+       help="sniffing.metadataOnly — never modify the target, only record it"),
+    _f("sniffing_domains_excluded", "excluded domains (one per line)", "textarea",
+       section="sniffing", depends_on={"sniffing_enabled": ["true"]},
+       placeholder="example.com\nfull:exact.example.org"),
+]
+
+# --------------------------------------------------------------------- #
+# inbound buffering (xray `allocate`)
+# --------------------------------------------------------------------- #
+ALLOCATE_FIELDS = [
+    _f("allocate_strategy", "buffer allocation strategy", "select",
+       options=["", "always", "random"], default="", section="allocate",
+       help="allocate.strategy (xray default: always)"),
+    _f("allocate_refresh", "buffer refresh (secs)", "int", placeholder="5",
+       section="allocate", help="allocate.refresh — only honoured with a strategy"),
+    _f("allocate_concurrency", "buffer concurrency", "int", placeholder="3",
+       section="allocate", help="allocate.concurrency"),
+]
 
 SNI_FIELD = _f("sni", "SNI / certificate name", placeholder="panel.example.com", required=True, section="tls")
 ALPN_FIELD = _f("alpn", "ALPN", "multiselect", options=_ALPN, default=["h2", "http/1.1"], section="tls")
@@ -209,6 +461,66 @@ REALITY_FIELDS = [
 FLOW_FIELD = _f("flow", "flow", "select",
                 options=["xtls-rprx-vision"], required=False, section="advanced",
                 help="recommended for VLESS + TCP + TLS/REALITY")
+
+# VLESS-native encryption (xray `vlessenc` / ML-KEM-768) — the inbound holds a
+# PRIVATE "decryption" key, every client receives the matching PUBLIC
+# "encryption" string (derived, never typed twice). Values are validated by
+# app.studio.vlessenc against the real binary's grammar (verified on xray
+# 26.11.9/26.3.27):
+#   decryption: mlkem768x25519plus.<native|xorpub|random>.<600s|A-Bs>.<key>
+#   encryption: mlkem768x25519plus.<native|xorpub|random>.0rtt.<pubkey>
+# "none" (the default) means encryption is off. The inbound's settings may
+# carry the client "encryption" mirror too (3x-ui stores it there and strips
+# it before handing the config to xray — the binary refuses a per-client
+# "encryption" inside an inbound: `"encryption" should not be in inbound
+# settings`).
+VLESS_DECRYPTION_FIELD = _f(
+    "decryption", "VLESS decryption (server key)", section="advanced",
+    default="none", placeholder="none — or mlkem768x25519plus.native.600s.<key>",
+    help="VLESS-native encryption, server side: 'none' disables it. Use the "
+         "generate button (x25519 / mlkem768): the matching client 'encryption' "
+         "key is derived automatically.")
+VLESS_ENCRYPTION_FIELD = _f(
+    "encryption", "VLESS client encryption (derived mirror)", section="advanced",
+    placeholder="mlkem768x25519plus.native.0rtt.<pubkey>",
+    help="what clients put in their 'encryption' field — derived from the "
+         "decryption key; blank / none = disabled")
+TESTSEED_FIELD = _f(
+    "testseed", "vision testseed (4 positive ints, comma separated)", section="advanced",
+    placeholder="900,500,900,256",
+    help="only for clients using the xtls-rprx-vision flow over TCP + "
+         "TLS/REALITY; xray's built-in default is 900,500,900,256")
+VLESS_ENCRYPTION_FIELDS = [VLESS_DECRYPTION_FIELD, VLESS_ENCRYPTION_FIELD]
+
+
+def _xray_vless_transports() -> list[Transport]:
+    """The xray VLESS matrix = the shared matrix + the VLESS-only fields.
+
+    * every cell gains decryption/encryption (VLESS-native encryption works
+      on any transport; 3x-ui's rule only excludes xdrive, which xray has
+      no codec for anyway);
+    * every cell gains the inbound-level `flow` (REALITY already carried it);
+    * `testseed` only exists on TCP + TLS/REALITY (3x-ui renders it exactly
+      there — the wizard CANNOT express "transport=+AND+security" through
+      depends_on, so the cell matrix itself is the gate)."""
+    transports = _xray_transports(reality=True)
+    for t in transports:
+        for s in t["securities"]:
+            keys = {f["key"] for f in s["fields"]}
+            extra: list[Field] = [
+                f for f in VLESS_ENCRYPTION_FIELDS if f["key"] not in keys
+            ]
+            if t["id"] == "tcp" and s["id"] in ("tls", "reality") and "flow" not in keys:
+                # xtls-rprx-vision is a RAW/TCP flow: xray does not carry it
+                # over ws/httpupgrade/grpc/xhttp/mkcp, so offering it there
+                # produced a listener whose share links asked for a flow the
+                # transport cannot run.
+                extra.append(FLOW_FIELD)
+            if t["id"] == "tcp" and s["id"] in ("tls", "reality"):
+                extra.append(TESTSEED_FIELD)
+            if extra:
+                s["fields"] = _merge_fields(s["fields"], extra)
+    return transports
 
 
 def _ss_field(*, allow_2022: bool) -> Field:
@@ -249,17 +561,80 @@ def _tls(extra: list[Field] | None = None) -> Security:
     return _sec("tls", "TLS", [SNI_FIELD, ALPN_FIELD, *TLS_UPLOAD_FIELDS, *(extra or [])])
 
 
-def _reality() -> Security:
-    return _sec("reality", "REALITY", [*REALITY_FIELDS, FLOW_FIELD])
+def _reality(*, flow: bool = True) -> Security:
+    """REALITY cell; ``flow`` only where xtls-rprx-vision can actually run.
+
+    Vision is a RAW/TCP flow — offering it on XHTTP/gRPC+REALITY produced
+    listeners whose links asked for a flow those transports cannot carry.
+    """
+    fields: list[Field] = list(REALITY_FIELDS)
+    if flow:
+        fields.append(FLOW_FIELD)
+    return _sec("reality", "REALITY", fields)
 
 
 # --------------------------------------------------------------------- #
 # transport builders per engine (the verified matrices)
 # --------------------------------------------------------------------- #
 
+UDP_RELAY_FIELD = _f(
+    "udp_relay", "relay UDP", "bool", default=True, section="general",
+    help="serve UDP on this listener too (socks/proxy settings.udp, "
+         "dokodemo-door and shadowsocks network: tcp,udp vs tcp). A UDP-capable "
+         "listener is what makes UDP-based user traffic work at all.")
+
+
+def _merge_fields(*groups: list[Field] | None) -> list[Field]:
+    """Concatenate field groups, first definition of a key wins.
+
+    The matrix layers shared groups (sockopt / sniffing / allocate) over
+    transport- and protocol-specific groups, so the same key could otherwise be
+    offered twice inside one cell.
+    """
+    merged: list[Field] = []
+    seen: set[str] = set()
+    for group in groups:
+        for field in group or []:
+            if field["key"] in seen:
+                continue
+            seen.add(field["key"])
+            merged.append(field)
+    return merged
+
+
+def _extend(transports: list[Transport], extra: list[Field],
+            *, drop: set[str] | None = None) -> list[Transport]:
+    """Reuse a verified transport matrix with extra fields merged in.
+
+    The shadowsocks builder used to REBUILD each security from scratch, which
+    silently threw away every transport/shared field (sockopt, sniffing,
+    allocate, mKCP tuning) for that protocol — the same "offered here, missing
+    there" drift this module keeps fixing. Extending the verified cells instead
+    keeps one matrix.
+    """
+    out: list[Transport] = []
+    for transport in transports:
+        securities: list[Security] = []
+        for security in transport["securities"]:
+            fields = [f for f in security["fields"]
+                      if not drop or f["key"] not in drop]
+            securities.append(_sec(security["id"], security["label"],
+                                   _merge_fields(fields, extra)))
+        out.append(_tr(transport["id"], transport["label"], securities))
+    return out
+
+
 def _xray_transports(*, reality: bool, tls_only: bool = False,
                      none_too: bool = True) -> list[Transport]:
-    """Verified Xray matrix: REALITY only on RAW/XHTTP/gRPC."""
+    """Verified Xray matrix: REALITY only on RAW/XHTTP/gRPC.
+
+    Every cell additionally carries the server-side depth the operator asked
+    for: ``sockopt`` (kernel knobs), ``sniffing`` (what the listener inspects)
+    and ``allocate`` (buffer pooling) apply to any xray listener, so they are
+    attached here — once — instead of being repeated per transport. Transport
+    specific groups (ws heartbeat, gRPC keep-alive, mKCP tuning, PROXY
+    protocol) are merged only where xray really honours them.
+    """
     out: list[Transport] = []
     for tid, label, fields in (
         ("tcp", "TCP (raw)", XRAY_TCP_HTTP_FIELDS),
@@ -271,16 +646,29 @@ def _xray_transports(*, reality: bool, tls_only: bool = False,
     ):
         secs: list[Security] = []
         if reality and tid in ("tcp", "xhttp", "grpc"):
-            secs.append(_reality())
+            secs.append(_reality(flow=tid == "tcp"))
         if tls_only:
             secs.append(_tls())
         elif none_too:
             secs += [_tls(), _none()]
         else:
             secs.append(_none())
-        if fields:
+        transport_extra: list[Field] = list(fields or [])
+        if tid == "ws":
+            transport_extra += WS_HEARTBEAT_FIELDS
+        if tid == "grpc":
+            transport_extra += GRPC_SERVER_EXTRA
+        if tid in ("tcp", "ws", "httpupgrade", "xhttp"):
+            # PROXY protocol is a TCP-level header: meaningful only for the
+            # transports that ride plain TCP.
+            transport_extra.append(PROXY_PROTOCOL_FIELD)
+        sockopt_group = (_SOCKOPT_GENERIC if tid == "mkcp"
+                         else [*SOCKOPT_FIELDS, *_SOCKOPT_GENERIC])
+        shared = _merge_fields(transport_extra, sockopt_group, SNIFFING_FIELDS,
+                               ALLOCATE_FIELDS)
+        if shared:
             for s in secs:
-                s["fields"] = [*fields, *s["fields"]]
+                s["fields"] = _merge_fields(shared, s["fields"])
         out.append(_tr(tid, label, secs))
     return out
 
@@ -316,42 +704,54 @@ def _singbox_proxy_transports(*, reality: bool, none_too: bool = True) -> list[T
 
 def _xray_blueprint() -> list[Protocol]:
     return [
-        _proto("vless", "VLESS", 443, _xray_transports(reality=True)),
+        _proto("vless", "VLESS", 443, _xray_vless_transports()),
         _proto("vmess", "VMess", 8443, _xray_transports(reality=False)),
         _proto("trojan", "Trojan", 8443,
                [t for t in _xray_transports(reality=True, tls_only=True)]),
+        #: shadowsocks keeps the verified transport matrix but never the
+        #: RAW/TCP HTTP camouflage (that header belongs to the VMess/VLESS
+        #: framing, not to a shadowsocks stream) — everything else, including
+        #: sockopt/sniffing/allocate/mKCP tuning, is inherited.
         _proto("shadowsocks", "Shadowsocks", 8388,
-               [_tr(t["id"], t["label"],
-                    [_tls([*(MKCP_FIELDS if t["id"] == "mkcp" else []),
-                           _ss_field(allow_2022=False)]),
-                     _none([*(MKCP_FIELDS if t["id"] == "mkcp" else []),
-                            _ss_field(allow_2022=False)])])
-                for t in _xray_transports(reality=False)]),
+               _extend(_xray_transports(reality=False),
+                       [UDP_RELAY_FIELD, _ss_field(allow_2022=False)],
+                       drop={"header_type", "path", "host", "http_method",
+                             "request_headers", "response_status",
+                             "response_reason", "response_headers"})),
+        #: SOCKS/HTTP/dokodemo are LOCAL proxy front-ends: the thing that
+        #: connects to them is a browser/OS proxy client or a plain
+        #: destination-shaped client, never an xray client that could perform a
+        #: TLS/REALITY handshake. Offering TLS there (the old matrix did) built
+        #: a listener nothing could talk to, so the security layer is locked to
+        #: "none" and the Security step disappears from the wizard for these
+        #: three protocols.
         _proto("socks", "SOCKS5 proxy", 1080, [
             _tr("tcp", "TCP (local proxy)", [
-                _tls(), _none([
+                _none([
                     _f("auth", "authentication", "select",
                        options=["noauth", "password"], default="noauth"),
                     _f("username", "username (when password auth)"),
                     _f("password", "password (when password auth)", "password"),
+                    UDP_RELAY_FIELD,
                 ]),
             ]),
         ]),
         _proto("http", "HTTP proxy", 8080, [
             _tr("tcp", "TCP (local proxy)", [
-                _tls(), _none([
+                _none([
                     _f("username", "username (optional)"),
                     _f("password", "password (optional)", "password"),
                 ]),
             ]),
         ]),
         _proto("dokodemo-door", "Dokodemo (port-forward · DNS relay)", 8053, [
-            _tr("tcp", "TCP+UDP forward", [
-                _tls(), _none([
+            _tr("tcp", "forward (TCP/UDP)", [
+                _none([
                     _f("address", "target address", placeholder="1.1.1.1",
                        required=True,
                        help="For a DNS relay use a resolver IP with target port 53."),
                     _f("target_port", "target port", "int", default=53, required=True),
+                    UDP_RELAY_FIELD,
                 ]),
             ]),
         ]),

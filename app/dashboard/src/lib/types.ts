@@ -505,7 +505,7 @@ export interface PanelInfo {
 }
 
 export interface PortalSettings {
-  portal_title: string; app_name: string; client_auth_mode: string;
+  portal_title: string; app_name: string; brand: string; client_auth_mode: string;
   subscription_path: string; subscription_url_prefix?: string | null;
   public_domain?: string | null; custom_subdomain?: string | null;
   public_port?: number | null; public_scheme?: "http" | "https";

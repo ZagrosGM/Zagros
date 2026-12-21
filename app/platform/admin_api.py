@@ -42,6 +42,37 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 from pydantic import BaseModel, Field, SecretStr
 
 # native Zagros multi-core nodes (see the nodes section at the bottom)
+_BACKGROUND_TASKS: set["asyncio.Task[Any]"] = set()
+
+
+def spawn_background(coro, *, label: str) -> "asyncio.Task[Any]":
+    """Run ``coro`` as a task that cannot vanish before it finishes.
+
+    ``asyncio.create_task(coro)`` without keeping a reference is a documented
+    footgun: the event loop only holds a WEAK reference to the task, so a
+    node/account fan-out could be garbage-collected mid-flight. That is
+    exactly the field report "the rules reach the node sometimes, sometimes
+    not" — the push had simply been collected. Keep a strong reference until
+    the task completes, and surface its exception instead of losing it.
+    """
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+
+    def _done(finished: "asyncio.Task[Any]") -> None:
+        _BACKGROUND_TASKS.discard(finished)
+        try:
+            exc = finished.exception()
+        except asyncio.CancelledError:
+            return
+        except Exception:  # noqa: BLE001 — never raise from a callback
+            return
+        if exc is not None:
+            logging.getLogger("zagros.background").error(
+                "%s failed: %s", label, exc, exc_info=exc)
+
+    task.add_done_callback(_done)
+    return task
+
 from app.nodes.client import NodeClientError
 from app.nodes.models import LifecycleBody, NodeCreate, NodeUpdate, PairBody
 from app.nodes.service import (
@@ -114,7 +145,11 @@ _PANEL_NETWORK_PENDING_KEY = "admin.panel.network.pending.v1"
 # shared helpers
 # --------------------------------------------------------------------- #
 
-_SECRETISH = ("secret", "password", "token", "private_key", "privatekey")
+# issue #5 smaller item 4: GET .../cores/{id}/settings returned ipsec_psk in
+# plain text (admin_password was masked, the PSK was not — "psk" was missing
+# from this list). Every credential-shaped setting name must be masked.
+_SECRETISH = ("secret", "password", "token", "private_key", "privatekey",
+              "psk", "passphrase")
 
 
 def _mask_settings(settings: dict[str, Any]) -> dict[str, Any]:
@@ -683,8 +718,11 @@ async def cores_settings_put(core_id: str, body: CoreSettingsBody,
     before = {k: driver.settings.get(k) for k in clean}
     driver.settings.update(clean)
     await runtime.core_manager.persist_settings(core_id)
+    # The audit trail is readable by every sudo admin; never store raw
+    # secrets (admin_password, ipsec_psk, ...) in it — mask like the GET.
     _audit(runtime, "core.settings.update", target=core_id,
-           detail={"before": before, "after": clean}, request=request)
+           detail={"before": _mask_settings(before),
+                   "after": _mask_settings(clean)}, request=request)
     # restart so the running process picks the values up (honour the core's
     # lifecycle: a stopped core stays stopped)
     was_running = manager.state_of(core_id) == CoreState.RUNNING
@@ -1201,6 +1239,35 @@ async def routing_preview(body: RoutingBody, runtime=Depends(get_runtime)):
     return report.model_dump(mode="json")
 
 
+async def _fanout_policy_logged(runtime, node_ids: list[int] | None = None):
+    """Push the rule set to paired nodes and REPORT the outcome.
+
+    ``fanout_policy`` isolates failures per node and hands them back in a
+    summary that no caller ever read, so a node that REJECTED the payload was
+    indistinguishable from one that applied it — the "it works on the master,
+    sometimes not on the node" half of the routing field report. Log every
+    per-node failure so it shows up in the panel log instead of vanishing.
+    """
+    log = logging.getLogger("zagros.nodes")
+    try:
+        summary = await fanout_policy(runtime, node_ids)
+    except Exception as exc:  # noqa: BLE001 - background task, never raise
+        log.error("node policy fan-out crashed: %s", exc, exc_info=exc)
+        return None
+    for item in summary.get("errors") or []:
+        log.error("node %s rejected the policy push: %s",
+                  item.get("node_id"), item.get("error"))
+    for item in summary.get("skipped") or []:
+        log.warning("node %s skipped the policy push: %s",
+                    item.get("node_id"), item)
+    if summary.get("pushed"):
+        log.info("node policy fan-out: %d node(s) updated%s",
+                 len(summary["pushed"]),
+                 (f", {len(summary['errors'])} failed"
+                  if summary.get("errors") else ""))
+    return summary
+
+
 @zagros_admin_router.post("/routing/deploy")
 async def routing_deploy(body: RoutingBody, runtime=Depends(get_runtime)):
     previous = await _load_rules(runtime)
@@ -1253,7 +1320,8 @@ async def routing_deploy(body: RoutingBody, runtime=Depends(get_runtime)):
     # f-noderouting-2: a saved rule set reaches paired nodes too — the
     # fanout is asynchronous and per-node isolated; its outcome shows up in
     # the node's next status/sync view, never as a UI error here.
-    asyncio.create_task(fanout_policy(runtime))
+    spawn_background(_fanout_policy_logged(runtime),
+                     label="node policy fan-out")
     return result
 
 
@@ -2564,7 +2632,7 @@ async def _template_sample_context(runtime, request: Request | None = None):
     brand, app_name, support_url, lang = "Zagros", "Zagros", None, "fa"
     try:
         settings = await runtime.portal_settings.get_portal_settings()
-        brand, app_name = settings.brand, settings.app_name
+        brand, app_name = settings.effective_brand(), settings.app_name
         support_url, lang = settings.support_url, settings.default_lang or "fa"
         base = (settings.normalize().public_base_url() or "").rstrip("/")
     except Exception:  # noqa: BLE001 — a sample is a sample
@@ -3757,7 +3825,8 @@ async def users_bulk_create(
     if created_usernames:
         # A node serves the accounts it was last told about; without this a
         # whole batch of new users would connect nowhere until the next sweep.
-        asyncio.create_task(fanout_accounts(runtime, force=True))
+        spawn_background(fanout_accounts(runtime, force=True),
+                         label="node account fan-out")
     return {"ok": True, "created_count": len(created_usernames), "usernames": created_usernames}
 
 
@@ -3780,9 +3849,14 @@ async def users_apply_template(
 
     Applies the template's quota, expiry duration and core access in one
     pass (full-state grants: cores the template does not mention are
-    revoked). Xray-only templates report skipped — the legacy proxy sets
-    are per-user credentials, silently rewriting them would drop keys.
-    Non-sudo admins may only touch their own users.
+    revoked). The template link (``template_id``) is recorded on every
+    touched user.
+
+    What is NOT applied is the Xray (legacy) inbound selection: the legacy
+    proxy sets are per-user credentials and the panel does not rewrite
+    them here, so an Xray-only template still applies its quota/expiry/
+    link but leaves the users' Xray proxies and inbound exclusions as they
+    are. Non-sudo admins may only touch their own users.
     """
     from datetime import datetime, timedelta
     from app.db import GetDB, crud
@@ -3844,7 +3918,8 @@ async def users_apply_template(
                 errors.append({"username": username, "error": str(exc)[:200]})
 
     if applied:
-        asyncio.create_task(fanout_accounts(runtime, force=True))
+        spawn_background(fanout_accounts(runtime, force=True),
+                         label="node account fan-out")
     return {"ok": not errors, "applied": applied, "errors": errors,
             "template_id": body.template_id}
 
@@ -3910,7 +3985,8 @@ async def users_bulk_inbound(
                 errors.append({"username": username, "error": str(exc)[:200]})
 
     if changed:
-        asyncio.create_task(fanout_accounts(runtime, force=True))
+        spawn_background(fanout_accounts(runtime, force=True),
+                         label="node account fan-out")
     return {"ok": not errors, "changed": changed, "errors": errors}
 
 
@@ -4076,7 +4152,8 @@ async def users_delete_by_status(
             except Exception as exc:
                 logger.error("Failed to delete user %s by status: %s", dbuser.username, exc)
 
-        asyncio.create_task(fanout_accounts(runtime, force=True))
+        spawn_background(fanout_accounts(runtime, force=True),
+                         label="node account fan-out")
         return {
             "ok": True,
             "status": status_val,
@@ -4290,35 +4367,90 @@ async def run_backup_service(runtime=Depends(get_runtime)):
 
 # ----------------------------------------------------------------- restore --
 @zagros_admin_router.post("/restore/upload")
-async def upload_restore_archive(file: UploadFile = File(...),
+async def upload_restore_archive(file: list[UploadFile] | None = File(None),
+                                 files: list[UploadFile] | None = File(None),
                                  source: str = Form("zagros"),
                                  runtime=Depends(get_runtime)):
-    """Stage an uploaded archive. Nothing is restored yet — inspect first."""
+    """Stage uploaded archive(s). Nothing is restored yet — inspect first.
+
+    Accepts one file or several: the ``.part-NNN`` slices and/or the db+data
+    bundles a Telegram delivery split into, or a plain single archive (the
+    original contract — ``staged`` stays the path of that one file).
+    """
     from app.platform import restore_service, restore_sources
 
+    uploads = [*(file or []), *(files or [])]
+    if not uploads:
+        raise HTTPException(400, "no file was uploaded")
     if source not in restore_sources.SOURCES:
         raise HTTPException(400, f"unsupported source: {source}")
     data_dir = _backup_data_dir(runtime)
-    suffix = ".tar.gz"
     tmp_dir = restore_service.staging_root(data_dir)
     tmp_dir.mkdir(parents=True, exist_ok=True)
-    tmp_path = tmp_dir / f".upload-{os.getpid()}-{int(time.time())}{suffix}"
+    stamp = f"{os.getpid()}-{int(time.time() * 1000)}"
+    staged_inputs: list[tuple[Path, str]] = []
+    total = 0
     try:
-        written = 0
-        with tmp_path.open("wb") as handle:
-            while chunk := await file.read(1024 * 1024):
-                written += len(chunk)
-                if written > restore_service.MAX_UPLOAD_BYTES:
-                    raise HTTPException(413, "archive is too large")
-                handle.write(chunk)
-    finally:
-        await file.close()
-    if written == 0:
-        tmp_path.unlink(missing_ok=True)
-        raise HTTPException(400, "uploaded file is empty")
-    staged = restore_service.save_upload(tmp_path, file.filename or "upload.tar.gz",
-                                         data_dir=data_dir)
-    return {"staged": str(staged), "source": source, "bytes": written}
+        for index, upload in enumerate(uploads):
+            tmp_path = tmp_dir / f".upload-{stamp}-{index}.bin"
+            try:
+                written = 0
+                with tmp_path.open("wb") as handle:
+                    while chunk := await upload.read(1024 * 1024):
+                        written += len(chunk)
+                        total += len(chunk)
+                        if written > restore_service.MAX_UPLOAD_BYTES:
+                            raise HTTPException(413, f"{upload.filename}: archive is too large")
+                        if total > restore_service.MAX_UPLOAD_BYTES * 4:
+                            raise HTTPException(413, "the upload is too large")
+                        handle.write(chunk)
+            finally:
+                await upload.close()
+            if written == 0:
+                tmp_path.unlink(missing_ok=True)
+                raise HTTPException(400, f"{upload.filename or 'file'} is empty")
+            staged_inputs.append((tmp_path, upload.filename or "upload.tar.gz"))
+    except HTTPException:
+        for path, _name in staged_inputs:
+            path.unlink(missing_ok=True)
+        raise
+
+    staged_paths = restore_service.save_uploads(staged_inputs, data_dir=data_dir)
+    if len(staged_paths) == 1:
+        return {"staged": str(staged_paths[0]), "source": source, "bytes": total,
+                "files": [str(staged_paths[0])]}
+    return {"staged": [str(p) for p in staged_paths], "source": source,
+            "bytes": total, "files": [str(p) for p in staged_paths]}
+
+
+def _staged_list(body: dict) -> list[str]:
+    """``staged`` may be a path or a list of paths (multi-archive upload)."""
+    raw = (body or {}).get("staged")
+    if raw is None:
+        raw = (body or {}).get("files") or []
+    if isinstance(raw, str):
+        raw = [raw] if raw else []
+    return [str(item) for item in raw if str(item)]
+
+
+def _staged_paths(body: dict) -> list[Path]:
+    from app.platform import restore_service
+
+    paths = [Path(item) for item in _staged_list(body)]
+    if not paths:
+        raise HTTPException(404, "staged archive not found — upload it again")
+    missing = [p for p in paths if not p.is_file()]
+    if missing:
+        names = ", ".join(p.name for p in missing)
+        raise HTTPException(404, f"staged archive not found ({names}) — upload it again")
+    # Everything must come from the same staging directory: it is the unit
+    # discard() deletes after the restore.
+    parents = {p.parent for p in paths}
+    if len(parents) > 1:
+        raise HTTPException(
+            400, "the uploaded files belong to different uploads — "
+                 "select them together and upload again")
+    return paths
 
 
 @zagros_admin_router.post("/restore/inspect")
@@ -4328,15 +4460,13 @@ async def inspect_restore_archive(body: dict, runtime=Depends(get_runtime)):
     from app.platform import backup_store, restore_service, restore_sources
 
     source = str((body or {}).get("source") or "zagros")
-    staged = str((body or {}).get("staged") or "")
     if source not in restore_sources.SOURCES:
         raise HTTPException(400, f"unsupported source: {source}")
-    path = Path(staged)
-    if not path.is_file():
-        raise HTTPException(404, "staged archive not found — upload it again")
+    paths = _staged_paths(body)
+    target = paths[0] if len(paths) == 1 else paths
     try:
         report = await asyncio.to_thread(
-            restore_service.inspect, path, source,
+            restore_service.inspect, target, source,
             session_factory=runtime.session_factory, cipher=runtime.cipher,
             users_repo=runtime.users, legacy_session_factory=GetDB)
     except (restore_service.RestoreError, backup_store.BackupError) as exc:
@@ -4354,17 +4484,16 @@ async def apply_restore_archive(body: dict, request: Request,
     from app.platform import backup_store, restore_service, restore_sources
 
     source = str((body or {}).get("source") or "zagros")
-    staged = str((body or {}).get("staged") or "")
     if source not in restore_sources.SOURCES:
         raise HTTPException(400, f"unsupported source: {source}")
-    path = Path(staged)
-    if not path.is_file():
-        raise HTTPException(404, "staged archive not found — upload it again")
+    paths = _staged_paths(body)
+    path = paths[0]
+    target = paths[0] if len(paths) == 1 else paths
 
     try:
         if source == "zagros":
             report = await asyncio.to_thread(
-                restore_service.restore_zagros, path, data_dir=_backup_data_dir(runtime),
+                restore_service.restore_zagros, target, data_dir=_backup_data_dir(runtime),
                 database_url=getattr(runtime, "database_url", None),
                 legacy_database_url=os.environ.get("SQLALCHEMY_DATABASE_URL"),
                 session_factory=runtime.session_factory, cipher=runtime.cipher,
@@ -4380,7 +4509,28 @@ async def apply_restore_archive(body: dict, request: Request,
     # The archive is staging-only once applied; keep nothing behind.
     await asyncio.to_thread(restore_service.discard, path)
     payload = report.to_dict()
-    if source != "zagros" and report.pending_inbounds:
+    if source != "zagros" and report.pending_xray_document:
+        # The source panel kept its xray configuration OUTSIDE the database
+        # (Marzban: marzban_data/xray_config.json). Restore it as ONE studio
+        # document — exact tags, outbounds and routing rules — with the
+        # certificate material it references, then write its hosts.
+        from app.persistence.legacy_reader import LegacySnapshot
+        from app.platform.restore_xray import materialize_imported_xray_config
+
+        snapshot = LegacySnapshot(
+            hosts=report.pending_hosts,
+            xray_document=report.pending_xray_document,
+            xray_certificates=report.pending_xray_certificates)
+        try:
+            payload = await materialize_imported_xray_config(
+                runtime, snapshot, payload, usernames=report.imported_usernames)
+        except Exception as exc:  # noqa: BLE001 — rows are in; say what failed
+            logger.warning("restore: xray configuration restore failed: %s", exc)
+            payload.setdefault("warnings", []).append(
+                "the users, hosts and admins were imported but the archive's xray "
+                f"configuration could not be applied: {exc} — paste "
+                "marzban_data/xray_config.json in Config Studio → Advanced Mode")
+    elif source != "zagros" and report.pending_inbounds:
         # 3x-ui carries its listeners in the database: create them on the
         # xray core (studio transaction — async, under the core lock) and
         # attach the imported users, so "imported" means "can connect".

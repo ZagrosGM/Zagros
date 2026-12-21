@@ -574,6 +574,31 @@ class SQLStudioStore:
 _PORTAL_SETTINGS_KEY = "portal.settings"
 
 
+def _with_white_label_brand(session_factory, settings: "PortalSettings") -> "PortalSettings":
+    """Merge the white-label branding row into the portal settings (#10/#17).
+
+    The portal used to render the stock vendor name no matter what the
+    operator set in Settings → General. The branding row (``panel_name`` and
+    ``show_powered_by``) now feeds the portal: the panel name becomes the
+    brand fallback and the footer switch removes "Powered by ..." entirely.
+
+    Derived fields are never persisted — the portal row keeps only its own
+    columns; a read failure falls back to stock behaviour.
+    """
+    try:
+        from app.platform.branding import load as _load_branding
+
+        branding = _load_branding(session_factory)
+        panel = (branding.panel_name or "").strip() or None
+        show = branding.show_powered_by
+    except Exception:  # noqa: BLE001 — branding must never break delivery
+        panel, show = None, None
+    return settings.model_copy(update={
+        "derived_brand": panel,
+        "powered_by": show,
+    })
+
+
 class SQLPortalSettingsStore:
     def __init__(self, session_factory) -> None:
         self._sf = session_factory
@@ -582,9 +607,9 @@ class SQLPortalSettingsStore:
         def _sync() -> PortalSettings:
             with self._sf() as s:
                 row = s.get(SettingModel, _PORTAL_SETTINGS_KEY)
-                if row is None:
-                    return PortalSettings()
-                return PortalSettings.model_validate(row.value_json or {})
+                settings = (PortalSettings.model_validate(row.value_json or {})
+                            if row is not None else PortalSettings())
+            return _with_white_label_brand(self._sf, settings)
         return await asyncio.to_thread(_sync)
 
     async def save_portal_settings(self, settings: PortalSettings) -> PortalSettings:

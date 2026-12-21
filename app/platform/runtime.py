@@ -59,6 +59,23 @@ class PlatformConfigError(RuntimeError):
     pass
 
 
+async def _daemon_ready(driver) -> bool:
+    """False when a live-only driver's daemon is not up yet (issue #5).
+
+    Drivers that talk to a long-running daemon (SoftEther/vpncmd) expose
+    ``daemon_ready_for_commands``: a free local process probe. Deferring
+    without issuing commands avoids the boot-time vpncmd login burst that
+    tripped SoftEther's rate limit on every start.
+    """
+    hook = getattr(driver, "daemon_ready_for_commands", None)
+    if not callable(hook):
+        return True
+    try:
+        return bool(await hook())
+    except Exception:  # noqa: BLE001 — a probe failure must not block boot
+        return True
+
+
 def _normalize_legacy_cipher(protocol: str, settings: dict) -> dict:
     """Map pre-canonical Shadowsocks cipher names on account replay.
 
@@ -319,6 +336,13 @@ class PlatformRuntime:
             account_pending = await self._retry_deferred_boot_work(
                 self._restore_core_accounts, account_pending, label="account")
         routing = set(getattr(self, "_boot_routing_deferred", set()) or set())
+        if studio_pending or account_pending:
+            logger.error(
+                "boot deferred retry finished with unresolved cores: "
+                "studio=%s account=%s", sorted(studio_pending),
+                sorted(account_pending))
+        else:
+            logger.info("boot deferred retry finished: all cores reconciled")
         await self._write_boot_report(studio_pending, account_pending, routing)
 
     async def _retry_deferred_boot_work(
@@ -357,11 +381,16 @@ class PlatformRuntime:
                 delay = min(2.0 + (attempt - 1) * 0.5, 8.0)
                 await asyncio.sleep(delay)
             remaining = await operation(remaining)
-            if remaining:
-                logger.warning(
-                    "%s reconciliation still deferred after warm-up attempt %d/%d: %s",
-                    label, attempt, attempts, sorted(remaining),
+            if not remaining:
+                logger.info(
+                    "%s reconciliation completed on warm-up attempt %d/%d",
+                    label, attempt, attempts,
                 )
+                break
+            logger.warning(
+                "%s reconciliation still deferred after warm-up attempt %d/%d: %s",
+                label, attempt, attempts, sorted(remaining),
+            )
         return remaining
 
     async def boot_cores(self) -> None:
@@ -416,6 +445,17 @@ class PlatformRuntime:
                     await self.core_manager.start_core("xray")
             except Exception as exc:  # noqa: BLE001 — other cores still boot
                 logger.error("built-in xray recovery/start failed: %s", exc)
+            # Issue #13: the boot is the moment a newly-added inbound (created
+            # while the panel was down, or by an upgrade that introduced one)
+            # would otherwise auto-join every user of its protocol. Diff the
+            # catalog against the seen set and exclude it from the users that
+            # must not receive it; the first observation only seeds the set.
+            try:
+                from app.platform.provisioning import apply_new_inbound_exclusions
+
+                await apply_new_inbound_exclusions(self, "xray")
+            except Exception as exc:  # noqa: BLE001 — boot must not fail on this
+                logger.warning("boot: new-inbound exclusion sweep failed: %s", exc)
         # Rules/outbounds are desired state just like Studio documents and
         # accounts. Older boots restored the latter two but silently forgot
         # the network graph, so every update/restart returned service traffic
@@ -442,6 +482,16 @@ class PlatformRuntime:
         try:
             raw_outbounds = await self.kv.get_value("admin.outbounds.v1") or []
             raw_rules = await self.kv.get_value("admin.routing.rules.v1") or []
+            if not raw_outbounds and not raw_rules:
+                # Nothing was ever stored here. Deploying that emptiness used
+                # to strip the routing graph of a RESTORED core configuration
+                # (Marzban carries its rules inside xray_config.json, not in
+                # this KV) — a restore looked complete until the next boot.
+                # Absent desired state means "leave the engine alone".
+                logger.info(
+                    "network policy hydration: no persisted outbound/rule "
+                    "documents — the running core configuration is left as is")
+                return set()
             from app.cores.outbounds.repository import OutboundSecretCodec
             from app.cores.routing.model import RoutingRule
 
@@ -451,6 +501,22 @@ class PlatformRuntime:
                 self.outbound_manager.unregister(existing.name)
             for outbound in outbounds:
                 self.outbound_manager.register(outbound)
+            if await self._document_owns_routing(outbounds, rules):
+                # The restored core document IS the deployed routing graph and
+                # the stored rows are a mirror of it (see
+                # ``app.platform.restore_policy``). Redeploying that mirror on
+                # every boot would translate the document's own rules and
+                # write a second, equivalent graph into the core's managed
+                # store — drift without a behavioural gain, plus two core
+                # restarts. Register them (the Outbounds/Routing pages and
+                # ``routing/targets`` need the registry) and leave the core
+                # configuration the restore applied.
+                logger.info(
+                    "network policy hydration: %d outbound(s) and %d rule(s) are "
+                    "the mirror of the restored core document, which already "
+                    "carries its own routing — registered for the panel pages, "
+                    "not redeployed", len(outbounds), len(rules))
+                return set()
             await self.outbound_manager.deploy()
             await self.routing_engine.deploy(rules, outbounds=outbounds)
             logger.info(
@@ -461,6 +527,34 @@ class PlatformRuntime:
         except Exception as exc:  # noqa: BLE001 — report must fail closed
             logger.error("network policy hydration failed: %s", exc)
             return {"policy"}
+
+    async def _document_owns_routing(self, outbounds, rules) -> bool:
+        """True when the stored policy rows are only a mirror of the core document.
+
+        A restored Marzban/3x-ui panel keeps outbounds and rules inside its own
+        xray document; :mod:`app.platform.restore_policy` copies them into KV so
+        the Outbounds/Routing pages are not blank. That mirror must not be
+        *redeployed* over the document the restore applied: it is the same graph
+        expressed twice, and the deploy would replace the document's rules with
+        their translations and write a duplicate outbound set into the core's
+        managed store.
+
+        Only a pure mirror is skipped. As soon as the operator adds a row of
+        their own (or edits a name), hydration deploys again exactly as before.
+        """
+        if not outbounds or not rules:
+            return False
+        from app.platform.restore_policy import MIRROR_PREFIX, RULE_PREFIX
+
+        if not all(str(o.name).startswith(MIRROR_PREFIX) for o in outbounds):
+            return False
+        if not all(str(r.name).startswith(RULE_PREFIX) for r in rules):
+            return False
+        try:
+            document = await self.studio_store.get_document("xray")
+        except Exception:  # noqa: BLE001 — no studio store means no document
+            return False
+        return bool(((document or {}).get("routing") or {}).get("rules"))
 
     async def _write_boot_report(
         self, studio_deferred: set[str], account_deferred: set[str],
@@ -543,6 +637,20 @@ class PlatformRuntime:
                 deferred.add(core_id)
                 continue
             if not doc:
+                continue
+            if not await _daemon_ready(driver):
+                deferred.add(core_id)
+                logger.info(
+                    "studio hydration: %s daemon is not running yet — deferred "
+                    "to the post-start retry (no vpncmd probe issued)", core_id)
+                continue
+            # A stored document with no inbounds is a truthful "nothing
+            # configured" state, not a failure: retrying it 60 times only
+            # produced a wall of errors for cores the operator never wired up.
+            if isinstance(doc, dict) and doc.get("inbounds") == []:
+                logger.info(
+                    "studio hydration: %s has no configured inbounds — nothing "
+                    "to restore", core_id)
                 continue
             try:
                 before = copy.deepcopy(doc)
@@ -653,6 +761,17 @@ class PlatformRuntime:
                     enabled=True, expire_at=lease.not_after,
                     settings=dict(lease.settings),
                 ))
+            try:
+                driver = self.core_manager.get(core_id)
+            except Exception:  # noqa: BLE001 — core vanished mid-boot
+                driver = None
+            if driver is not None and not await _daemon_ready(driver):
+                deferred.add(core_id)
+                logger.info(
+                    "account hydration: %s daemon is not running yet — %d "
+                    "account(s) deferred to the post-start retry (no vpncmd "
+                    "probe issued)", core_id, len(accounts))
+                continue
             try:
                 await self.core_manager.sync_accounts(core_id, accounts)
                 logger.info("account hydration: %s restored %d account(s)",

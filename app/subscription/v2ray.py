@@ -90,6 +90,8 @@ class V2rayShareLink(str):
                 port=inbound["port"],
                 id=settings["id"],
                 flow=settings.get("flow", ""),
+                encryption=inbound.get("encryption") or "none",
+                xhttp_raw=inbound.get("xhttp") or {},
                 net=net,
                 tls=inbound["tls"],
                 sni=inbound.get("sni", ""),
@@ -270,6 +272,7 @@ class V2rayShareLink(str):
               host='',
               type='',
               flow='',
+              encryption='none',
               tls='none',
               sni='',
               fp='',
@@ -289,14 +292,22 @@ class V2rayShareLink(str):
               heartbeatPeriod: int = 0,
               keepAlivePeriod: int = 0,
               xmux: dict = {},
+              xhttp_raw: dict = {},
               ):
 
         payload = {
             "security": tls,
             "type": net,
-            "headerType": type
+            "headerType": type,
+            # VLESS-native encryption (vlessenc): the client-side PUBLIC
+            # half; "none" = off. 3x-ui writes this on every vless link.
+            "encryption": encryption or "none",
         }
         if flow and (tls in ('tls', 'reality') and net in ('tcp', 'raw', 'kcp') and type != 'http'):
+            payload['flow'] = flow
+        elif flow and encryption not in ("", "none"):
+            # encryption-wrapped Vision runs on any transport (3x-ui's
+            # vlessFlowAllowed rule, verified against the xray runtime)
             payload['flow'] = flow
 
         if net == 'grpc':
@@ -315,22 +326,39 @@ class V2rayShareLink(str):
             payload["path"] = path
             payload["host"] = host
             payload["mode"] = mode
-            extra = {
-                "scMaxEachPostBytes": sc_max_each_post_bytes,
-                "scMaxConcurrentPosts": sc_max_concurrent_posts,
-                "scMinPostsIntervalMs": sc_min_posts_interval_ms,
-                "xPaddingBytes": x_padding_bytes,
-                "noGRPCHeader": noGRPCHeader,
-            }
-            if keepAlivePeriod > 0:
-                extra["keepAlivePeriod"] = keepAlivePeriod
-            if xmux:
-                extra["xmux"] = xmux
-            payload["extra"] = json.dumps(extra)
+            if xhttp_raw:
+                # full xhttpSettings knob map (catalog `xhttp` projection):
+                # one shared builder for every link surface (3x-ui parity)
+                from app.utils.xhttp_link import build_xhttp_extra
+
+                extra = build_xhttp_extra(xhttp_raw)
+                if extra:
+                    payload["extra"] = json.dumps(extra)
+                if xhttp_raw.get("xPaddingBytes"):
+                    payload["x_padding_bytes"] = str(xhttp_raw["xPaddingBytes"])
+            else:
+                extra = {
+                    "scMaxEachPostBytes": sc_max_each_post_bytes,
+                    "scMaxConcurrentPosts": sc_max_concurrent_posts,
+                    "scMinPostsIntervalMs": sc_min_posts_interval_ms,
+                    "xPaddingBytes": x_padding_bytes,
+                    "noGRPCHeader": noGRPCHeader,
+                }
+                if keepAlivePeriod > 0:
+                    extra["keepAlivePeriod"] = keepAlivePeriod
+                if xmux:
+                    extra["xmux"] = xmux
+                payload["extra"] = json.dumps(extra)
 
         elif net == 'kcp':
             payload['seed'] = path
             payload["host"] = host
+            # tuned mKCP parameters travel in the link (mtu/tti/…); a client
+            # that keeps xray's defaults fragments differently from the server
+            for key in ('mtu', 'tti', 'congestion', 'uplinkCapacity',
+                        'downlinkCapacity', 'readBufferSize', 'writeBufferSize'):
+                if inbound.get(key) not in (None, ''):
+                    payload[key] = inbound[key]
 
         elif net == "ws":
             payload["path"] = path
@@ -439,6 +467,12 @@ class V2rayShareLink(str):
         elif net == 'kcp':
             payload['seed'] = path
             payload["host"] = host
+            # tuned mKCP parameters travel in the link (mtu/tti/…); a client
+            # that keeps xray's defaults fragments differently from the server
+            for key in ('mtu', 'tti', 'congestion', 'uplinkCapacity',
+                        'downlinkCapacity', 'readBufferSize', 'writeBufferSize'):
+                if inbound.get(key) not in (None, ''):
+                    payload[key] = inbound[key]
 
         elif net == "ws":
             payload["path"] = path
@@ -809,7 +843,8 @@ class V2rayJsonConfig(str):
         }
 
     @staticmethod
-    def vless_config(address=None, port=None, id=None, flow="") -> dict:
+    def vless_config(address=None, port=None, id=None, flow="",
+                     encryption="none") -> dict:
         return {
             "vnext": [
                 {
@@ -819,7 +854,7 @@ class V2rayJsonConfig(str):
                         {
                             "id": id,
                             "security": "auto",
-                            "encryption": "none",
+                            "encryption": encryption or "none",
                             "email": "https://github.com/zagros-panel/zagros",
                             "alterId": 0,
                             "flow": flow
@@ -1016,15 +1051,16 @@ class V2rayJsonConfig(str):
                                                      id=settings['id'])
 
         elif inbound['protocol'] == 'vless':
-            if net in ('tcp', 'raw', 'kcp') and headers != 'http' and tls in ('tls', 'reality'):
+            enc_on = str(inbound.get('decryption') or 'none') not in ('', 'none')
+            if (net in ('tcp', 'raw', 'kcp') and headers != 'http'
+                    and tls in ('tls', 'reality')) or enc_on:
                 flow = settings.get('flow', '')
             else:
                 flow = None
 
-            outbound["settings"] = self.vless_config(address=address,
-                                                     port=port,
-                                                     id=settings['id'],
-                                                     flow=flow)
+            outbound["settings"] = self.vless_config(
+                address=address, port=port, id=settings['id'], flow=flow,
+                encryption=inbound.get('encryption') or 'none')
 
         elif inbound['protocol'] == 'trojan':
             outbound["settings"] = self.trojan_config(address=address,

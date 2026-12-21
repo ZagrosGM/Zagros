@@ -153,7 +153,245 @@ def _attach_exclusions(session, proxy_row, tags: list[str]) -> int:
     return attached
 
 
+def _admin_hash(entry: dict[str, Any]) -> str:
+    """The hash to store for an imported admin row.
+
+    bcrypt (Marzban's own scheme) is kept byte-for-byte so the admin keeps the
+    password they already had; a source whose hashing we cannot verify arrives
+    with a generated password and gets a real hash instead of an unusable row.
+    """
+    from app.persistence.migration import is_verifiable_hash
+
+    generated = entry.get("generated_password")
+    if generated:
+        from app.utils.passwords import hash_password
+
+        return hash_password(str(generated))
+    stored = str(entry.get("password_hash") or entry.get("hashed_password") or "").strip()
+    return stored if is_verifiable_hash(stored) else ""
+
+
+def import_admins(snapshot: Any, session_factory, *, dry_run: bool = False) -> dict[str, Any]:
+    """Mirror the source's admins into the panel's OWN ``admins`` table.
+
+    The platform-side migration already imported them, and that is where the
+    operator saw the account — but the legacy store is what owns the users
+    (``users.admin_id``), the login session and the per-admin usage counters.
+    Without these rows every imported user has no owner and no imported admin
+    can sign in.
+    """
+    from app.db.models import Admin
+
+    report: dict[str, Any] = {"created": 0, "skipped_existing": 0,
+                              "admin_ids": {}, "warnings": []}
+    entries = list(getattr(snapshot, "admins", None) or [])
+    if not entries:
+        return report
+    with session_factory() as session:
+        existing = {str(row.username).lower(): row for row in session.query(Admin).all()}
+        for entry in entries:
+            username = str(entry.get("username") or "").strip()
+            if not username:
+                continue
+            row = existing.get(username.lower())
+            if row is not None:
+                report["skipped_existing"] += 1
+                report["admin_ids"][entry.get("id")] = row.id
+                continue
+            if dry_run:
+                report["created"] += 1
+                continue
+            hashed = _admin_hash(entry)
+            if not hashed:
+                report["warnings"].append(
+                    f"admin '{username}' has no usable password hash and was not imported")
+                continue
+            row = Admin(
+                username=username[:34],
+                hashed_password=hashed,
+                is_sudo=bool(entry.get("is_sudo")),
+                telegram_id=entry.get("telegram_id"),
+            )
+            session.add(row)
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                report["skipped_existing"] += 1
+                row = session.query(Admin).filter(
+                    Admin.username == username[:34]).first()
+                if row is not None:
+                    report["admin_ids"][entry.get("id")] = row.id
+                continue
+            existing[username.lower()] = row
+            report["created"] += 1
+            report["admin_ids"][entry.get("id")] = row.id
+    return report
+
+
+def import_usage_reset_logs(snapshot: Any, session_factory, *,
+                            dry_run: bool = False) -> dict[str, Any]:
+    """Carry the source's reset ledger — i.e. the users' LIFETIME usage.
+
+    ``used_traffic`` is only the CURRENT cycle; the panel derives lifetime as
+    ``used_traffic + sum(user_usage_logs.used_traffic_at_reset)``. Importing
+    the users without the ledger is how a 500 GB user arrived showing 12 GB.
+
+    Rows whose ``user_id`` is NULL carry no owner (Marzban writes them when a
+    user is deleted) and cannot be attributed — they are counted, never
+    guessed. Attribution is by the source's user id, and re-running the import
+    cannot duplicate a row.
+    """
+    from sqlalchemy import select
+
+    from app.db.models import User as LegacyUser
+    from app.db.models import UserUsageResetLogs
+
+    report: dict[str, Any] = {"imported": 0, "skipped_no_user": 0,
+                              "skipped_unknown_user": 0, "skipped_duplicate": 0,
+                              "warnings": []}
+    rows = list(getattr(snapshot, "usage_reset_logs", None) or [])
+    if not rows:
+        return report
+    by_source_id = {str(u.get("id")): str(u.get("username") or "").strip().lower()
+                    for u in (getattr(snapshot, "users", None) or [])}
+    with session_factory() as session:
+        legacy_ids = {str(name).lower(): uid for uid, name
+                      in session.execute(select(LegacyUser.id, LegacyUser.username)).all()}
+        for row in rows:
+            source_user = row.get("user_id")
+            if source_user in (None, ""):
+                report["skipped_no_user"] += 1
+                continue
+            username = by_source_id.get(str(source_user))
+            user_id = legacy_ids.get(username or "")
+            if user_id is None:
+                report["skipped_unknown_user"] += 1
+                continue
+            used = _as_int(row.get("used_traffic_at_reset"))
+            if used is None:
+                report["skipped_unknown_user"] += 1
+                continue
+            reset_at = _as_dt(row.get("reset_at"))
+            duplicate = session.execute(
+                select(UserUsageResetLogs.id).where(
+                    UserUsageResetLogs.user_id == user_id,
+                    UserUsageResetLogs.used_traffic_at_reset == used,
+                    UserUsageResetLogs.reset_at == reset_at,
+                ).limit(1)
+            ).first()
+            if duplicate is not None:
+                report["skipped_duplicate"] += 1
+                continue
+            if dry_run:
+                report["imported"] += 1
+                continue
+            session.add(UserUsageResetLogs(user_id=user_id,
+                                           used_traffic_at_reset=used,
+                                           reset_at=reset_at))
+            report["imported"] += 1
+        if not dry_run:
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                report["warnings"].append(
+                    "the usage ledger could not be written in one go — the users "
+                    "keep their current-cycle traffic only")
+                report["imported"] = 0
+    return report
+
+
+def import_nodes(snapshot: Any, session_factory, *, dry_run: bool = False) -> dict[str, Any]:
+    """Mirror the source's nodes into the panel's OWN ``nodes`` table."""
+    from app.db.models import Node
+    from app.models.node import NodeStatus
+
+    report: dict[str, Any] = {"created": 0, "skipped_existing": 0, "warnings": []}
+    entries = list(getattr(snapshot, "nodes", None) or [])
+    if not entries:
+        return report
+    known = {status.value for status in NodeStatus}
+    with session_factory() as session:
+        existing = {str(row.name).lower() for row in session.query(Node).all()}
+        for entry in entries:
+            name = str(entry.get("name") or "").strip()
+            address = str(entry.get("address") or "").strip()
+            if not name or not address:
+                report["warnings"].append(
+                    f"node id={entry.get('id')} has no name/address and was not imported")
+                continue
+            if name.lower() in existing:
+                report["skipped_existing"] += 1
+                continue
+            if dry_run:
+                report["created"] += 1
+                continue
+            raw_status = str(entry.get("status") or "").strip().lower()
+            status = raw_status if raw_status in known else "connecting"
+            row = Node(
+                name=name[:256],
+                address=address[:256],
+                port=_as_int(entry.get("port")) or 62050,
+                api_port=_as_int(entry.get("api_port")) or 62051,
+                xray_version=(str(entry.get("xray_version"))[:32]
+                              if entry.get("xray_version") else None),
+                # A restored node has no agent channel here yet; saying
+                # "connected" would be a lie the panel then acts on.
+                status=NodeStatus(status),
+                usage_coefficient=float(entry.get("usage_coefficient") or 1.0),
+                uplink=_as_int(entry.get("uplink")) or 0,
+                downlink=_as_int(entry.get("downlink")) or 0,
+            )
+            session.add(row)
+            try:
+                session.commit()
+            except IntegrityError:
+                session.rollback()
+                report["skipped_existing"] += 1
+                continue
+            existing.add(name.lower())
+            report["created"] += 1
+    return report
+
+
+def import_tls_row(snapshot: Any, session_factory, *, dry_run: bool = False) -> dict[str, Any]:
+    """Carry the legacy self-signed TLS pair when the panel has none yet."""
+    from app.db.models import TLS
+
+    report: dict[str, Any] = {"imported": 0, "skipped": 0, "warnings": []}
+    rows = list(getattr(snapshot, "tls", None) or [])
+    if not rows:
+        return report
+    with session_factory() as session:
+        if session.query(TLS.id).first() is not None:
+            report["skipped"] = len(rows)
+            return report
+        for row in rows:
+            key = str(row.get("key") or "")
+            certificate = str(row.get("certificate") or "")
+            if not key or not certificate:
+                report["skipped"] += 1
+                continue
+            if len(key) > 4096 or len(certificate) > 2048:
+                report["warnings"].append(
+                    "the legacy TLS pair in the source is longer than this panel's "
+                    "columns (key 4096 / certificate 2048 chars) and was kept as a "
+                    "file instead")
+                report["skipped"] += 1
+                continue
+            if dry_run:
+                report["imported"] += 1
+                continue
+            session.add(TLS(key=key, certificate=certificate))
+            report["imported"] += 1
+        if not dry_run:
+            session.commit()
+    return report
+
+
 def import_users(snapshot: Any, session_factory, *, admin_id: int | None = None,
+                 admin_ids: dict[Any, int] | None = None,
                  dry_run: bool = False) -> dict[str, Any]:
     """Create one panel user per imported user, carrying its proxies over.
 
@@ -220,7 +458,19 @@ def import_users(snapshot: Any, session_factory, *, admin_id: int | None = None,
                 download_limit_mbps=_as_int(entry.get("download_limit_mbps")) or 0,
                 upload_limit_mbps=_as_int(entry.get("upload_limit_mbps")) or 0,
                 note=(entry.get("note") or "")[:500] or None,
-                admin_id=admin_id,
+                admin_id=((admin_ids or {}).get(entry.get("admin_id")) or admin_id),
+                # Marzban keeps the subscription bookkeeping on the user row.
+                # Dropping it revoked every imported user's existing link
+                # (sub_revoked_at) and reset their "last app" telemetry.
+                sub_revoked_at=_as_dt(entry.get("sub_revoked_at")),
+                sub_updated_at=_as_dt(entry.get("sub_updated_at")),
+                sub_last_user_agent=(str(entry.get("sub_last_user_agent"))[:512]
+                                     if entry.get("sub_last_user_agent") else None),
+                on_hold_expire_duration=_as_int(entry.get("on_hold_expire_duration")),
+                on_hold_timeout=_as_dt(entry.get("on_hold_timeout")),
+                auto_delete_in_days=_as_int(entry.get("auto_delete_in_days")),
+                online_at=_as_dt(entry.get("online_at")),
+                last_status_change=_as_dt(entry.get("last_status_change")),
                 # f-import-links: keep the original creation date so the
                 # source panel's existing subscription links stay valid
                 # (link validation refuses tokens older than the row).

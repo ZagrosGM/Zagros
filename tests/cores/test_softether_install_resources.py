@@ -166,3 +166,24 @@ def test_concurrent_installs_share_one_build_lock(tmp_path, monkeypatch):
     assert count == 1
     assert len(results) == 2
     assert any("already installed" in result for result in results)
+
+
+def test_runtime_reinstall_preserves_adminip_restriction(tmp_path, monkeypatch):
+    """Issue #5E follow-up: the loopback admin allowlist (adminip.txt) is
+    written beside vpnserver by admin_source_restriction(); a runtime
+    reinstall/upgrade replaces the install root and must carry it over,
+    otherwise the loopback-only hardening silently disappears."""
+    backend, _cache, root, calls = _fixture_backend(tmp_path, monkeypatch)
+    backend._install_from_github()
+    # the daemon writes these beside vpnserver; adminip.txt is written by
+    # admin_source_restriction() (loopback-only administration allowlist)
+    (root / "vpn_server.config").write_text("server config v1")
+    (root / "adminip.txt").write_text(LocalSoftEtherBackend._ADMINIP_LOOPBACK)
+
+    # a second install (upgrade/repair) atomically replaces the live root
+    backend._install_from_github()
+
+    assert calls == {"download": 2, "build": 2}   # served from cache
+    assert (root / "vpn_server.config").read_text() == "server config v1"
+    assert (root / "adminip.txt").read_text() == LocalSoftEtherBackend._ADMINIP_LOOPBACK
+    assert 'vpn_server.config' in LocalSoftEtherBackend._PRESERVE_ON_INSTALL

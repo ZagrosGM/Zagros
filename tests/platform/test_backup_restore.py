@@ -13,6 +13,9 @@ Run: pytest tests/platform/test_backup_restore.py -q
 """
 from __future__ import annotations
 
+import json
+import os
+import shutil
 import sqlite3
 import sys
 import zipfile
@@ -646,36 +649,49 @@ class Test3xUiInboundLink:
 # f-backprune-1 — retention must not depend on Telegram delivery succeeding
 # --------------------------------------------------------------------------- #
 
-def test_backup_service_prunes_before_the_telegram_size_gate(tmp_path, monkeypatch):
-    """Once the archive passed 50 MB, run_once used to return BEFORE the
-    prune step — every subsequent backup was kept forever and the disk
-    filled. Pruning runs first now, delivery outcome second."""
+def _service_runtime(tmp_path, settings, state, data_dir=None):
+    """A minimal runtime + store for driving backup_service.run_once."""
+    import types
+
+    store = types.SimpleNamespace(
+        load=lambda: (settings, state), save_state=lambda s: None)
+    return types.SimpleNamespace(
+        backup_service=store, version="test",
+        database_url=f"sqlite:///{tmp_path}/zagros.db",
+        legacy_database_url=None), data_dir or str(tmp_path)
+
+
+def test_backup_service_prunes_first_even_when_delivery_is_impossible(tmp_path, monkeypatch):
+    """The archive-size gate must never skip retention.
+
+    The old code returned BEFORE the prune step once the archive passed
+    50 MB, so every subsequent backup was kept forever and the disk filled.
+    Pruning is an invariant of the run — delivery outcome second. (The over-
+    50 MB archive is no longer dropped either: with the default `auto`
+    delivery it is split and sent — see the tests below — but when the
+    upload itself is impossible or fails, the prune must still have run.)
+    """
     import types
 
     from app.platform import backup_service, backup_store
 
     keep = 2
     settings = types.SimpleNamespace(
-        schedule="", cron="0 3 * * *", include_logs=False,
+        schedule="", cron="0 3 * * *", include_logs=False, delivery="full",
         bot_token="", chat_id="", keep=keep)
     state = types.SimpleNamespace(
         last_run_at=None, last_status="", last_size_bytes=0,
-        last_archive="", last_error="", delivered=False)
-    store = types.SimpleNamespace(
-        load=lambda: (settings, state), save_state=lambda s: None)
-    runtime = types.SimpleNamespace(
-        backup_service=store, version="test",
-        database_url=f"sqlite:///{tmp_path}/zagros.db",
-        legacy_database_url=None)
+        last_archive="", last_error="", delivered=False,
+        delivery_mode="", delivered_parts=0)
+    runtime, data_dir = _service_runtime(tmp_path, settings, state)
 
     # pre-existing archives beyond keep, so prune has real work to do
-    data_dir = str(tmp_path)
     for i in range(5):
         Path(backup_store.path_for(f"zagros-backup-2026-10-0{i}-old.tar.gz",
                                    data_dir)).write_bytes(b"x" * 64)
 
     big_name = "zagros-backup-big.tar.gz"
-    # sparse 51 MB file: the archive really is above Telegram's gate
+    # sparse 51 MB file: the archive really is above Telegram's 50 MB limit
     with open(Path(data_dir) / big_name, "wb") as fh:
         fh.truncate(51 * 1024 * 1024)
     big_archive = types.SimpleNamespace(
@@ -689,13 +705,215 @@ def test_backup_service_prunes_before_the_telegram_size_gate(tmp_path, monkeypat
     monkeypatch.setattr(backup_service, "backup_store", backup_store)
     monkeypatch.setattr(backup_service, "send_to_telegram",
                         lambda *a, **k: (_ for _ in ()).throw(
-                            AssertionError("delivery must not be attempted "
-                                           "above the size gate")))
+                            RuntimeError("telegram down")))
 
     result = backup_service.run_once(runtime)
     assert result["delivered"] is False
     assert "50 MB" in (result.get("reason") or state.last_error)
     remaining = sorted(p.name for p in Path(data_dir).glob("*.tar.gz"))
-    # prune ran BEFORE the early return: keep newest `keep` (incl. the big one)
+    # prune ran BEFORE the delivery outcome: keep newest `keep` (incl. the big one)
     assert len(remaining) <= keep, remaining
     assert big_name in remaining
+
+
+def test_backup_service_full_delivery_mode_refuses_to_split(tmp_path, monkeypatch):
+    """delivery=full keeps the legacy single-archive contract: never split."""
+    import types
+
+    from app.platform import backup_service, backup_store
+
+    settings = types.SimpleNamespace(
+        schedule="", cron="0 3 * * *", include_logs=False, delivery="full",
+        bot_token="", chat_id="", keep=0, caption="", description="")
+    state = types.SimpleNamespace(
+        last_run_at=None, last_status="", last_size_bytes=0,
+        last_archive="", last_error="", delivered=False,
+        delivery_mode="", delivered_parts=0)
+    runtime, data_dir = _service_runtime(tmp_path, settings, state)
+
+    big_name = "zagros-backup-big.tar.gz"
+    with open(Path(data_dir) / big_name, "wb") as fh:
+        fh.truncate(51 * 1024 * 1024)
+    big_archive = types.SimpleNamespace(
+        name=big_name, size_bytes=51 * 1024 * 1024,
+        created_utc=__import__("datetime").datetime.now(
+            __import__("datetime").timezone.utc))
+    monkeypatch.setattr(backup_store, "create", lambda **kw: big_archive)
+    monkeypatch.setattr(backup_store, "path_for",
+                        lambda name, d: Path(d) / name)
+    monkeypatch.setattr(backup_service, "backup_store", backup_store)
+    monkeypatch.setattr(backup_service, "send_to_telegram",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("delivery=full must not upload")))
+
+    result = backup_service.run_once(runtime)
+    assert result["delivered"] is False
+    assert "50 MB" in (result.get("reason") or state.last_error)
+
+
+# --------------------------------------------------------------------------- #
+# the split / light delivery (issue: >50 MB archives were never delivered)
+# --------------------------------------------------------------------------- #
+def _light_delivery_fixture(tmp_path, monkeypatch, *, part_bytes=None):
+    """A real data_dir + runtime for driving backup_service.deliver()."""
+    import types
+
+    from app.platform import backup_store
+
+    data_dir = tmp_path / "var"
+    (data_dir / "certs").mkdir(parents=True)
+    (data_dir / "certs" / "server.crt").write_text("CERT")
+    # incompressible payload so the DATA bundle is realistically big
+    (data_dir / "certs" / "big.bin").write_bytes(os.urandom(120_000))
+    db = data_dir / "zagros.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT)")
+    con.execute("INSERT INTO users (username) VALUES ('alice')")
+    con.execute("CREATE TABLE user_usage (user_id INTEGER, uplink_bytes INT, downlink_bytes INT)")
+    con.execute("INSERT INTO user_usage VALUES (1, 12345, 67890)")
+    # the big journal table the light archive slims out
+    con.execute("CREATE TABLE usage_records (seq INTEGER PRIMARY KEY, user_id INT, bytes INT, note TEXT)")
+    con.executemany(
+        "INSERT INTO usage_records (user_id, bytes, note) VALUES (?, ?, ?)",
+        ((1, i, "x" * 300) for i in range(1500)))
+    con.commit()
+    con.close()
+
+    if part_bytes is not None:
+        monkeypatch.setattr(backup_store, "TELEGRAM_PART_BYTES", part_bytes)
+
+    settings = types.SimpleNamespace(
+        schedule="", cron="0 3 * * *", include_logs=False, delivery="auto",
+        bot_token="tok", chat_id="-100", keep=0, caption="P1", description="")
+    runtime = types.SimpleNamespace(version="test",
+                                    database_url=f"sqlite:///{db}",
+                                    legacy_database_url=None)
+    return data_dir, settings, runtime
+
+
+def _capture(sent_dir: Path):
+    """A fake send_to_telegram that KEEPS each uploaded file (the delivery
+    staging is deleted after the run, so the test captures it in-flight)."""
+    seen: list[tuple[str, str, Path]] = []
+
+    def fake_send(token, chat_id, file_path, *, caption=""):
+        src = Path(file_path)
+        dst = sent_dir / src.name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        seen.append((src.name, caption, dst))
+        return {"ok": True}
+
+    return seen, fake_send
+
+
+def test_light_delivery_sends_the_slim_database_as_its_own_archive(tmp_path, monkeypatch):
+    """Default delivery: the database is its own archive, slimmed without
+    losing vitals (users + the user_usage quota ledger survive; the journal
+    is emptied); everything else goes in a second archive of the same set."""
+    from app.platform import backup_service, backup_store
+
+    data_dir, settings, runtime = _light_delivery_fixture(tmp_path, monkeypatch)
+    artifact = backup_store.create(data_dir=data_dir,
+                                   database_url=f"sqlite:///{data_dir / 'zagros.db'}",
+                                   panel_version="test")
+    path = backup_store.path_for(artifact.name, data_dir)
+
+    sent_dir = tmp_path / "captured"
+    seen, fake_send = _capture(sent_dir)
+    monkeypatch.setattr(backup_service, "send_to_telegram", fake_send)
+
+    result = backup_service.deliver(settings, path, artifact, runtime=runtime,
+                                    data_dir=str(data_dir))
+    assert result["delivered"] is True, result
+    assert result["mode"] == "bundles"
+    assert result["parts"] == 2
+
+    names = [name for name, _c, _p in seen]
+    db_doc = next(n for n in names if "-db-" in n)
+    data_doc = next(n for n in names if "-data-" in n)
+    assert db_doc != data_doc
+    captions = {name: caption for name, caption, _p in seen}
+    assert "database bundle" in captions[db_doc]
+    assert "data bundle" in captions[data_doc]
+
+    # the database bundle: vitals kept, journal emptied, VACUUM really shrank it
+    db_path = sent_dir / db_doc
+    members = backup_store.archive_names(db_path)
+    assert "db/database.sqlite3" in members
+    assert "data/panel-data.tar.gz" not in members
+    extracted = tmp_path / "db-extract"
+    extracted.mkdir()
+    restore_service._extract(db_path, extracted)
+    snap = tmp_path / "slim.db"
+    snap.write_bytes((extracted / "db" / "database.sqlite3").read_bytes())
+    con = sqlite3.connect(snap)
+    assert con.execute("SELECT username FROM users").fetchall() == [("alice",)]
+    assert con.execute("SELECT uplink_bytes, downlink_bytes FROM user_usage").fetchall() \
+        == [(12345, 67890)]
+    assert con.execute("SELECT COUNT(*) FROM usage_records").fetchone() == (0,)
+    con.close()
+    # the slim DB is a fraction of the full one (1500 journal rows of 300 B)
+    full_size = (data_dir / "backups" / artifact.name).stat().st_size
+    assert db_path.stat().st_size < full_size
+
+    # the meta says how to interpret the bundle
+    meta = backup_store.meta_of(db_path)
+    assert meta["role"] == "db" and meta["compact"] == "yes"
+    assert "usage_records" in meta.get("emptied", "")
+    data_meta = backup_store.meta_of(sent_dir / data_doc)
+    assert data_meta["role"] == "data"
+    assert data_meta["set_id"] == meta["set_id"] != ""
+
+    # the data bundle holds the panel data, not the database
+    data_members = backup_store.archive_names(sent_dir / data_doc)
+    assert "data/panel-data.tar.gz" in data_members
+    assert not any(m.startswith("db/") for m in data_members)
+
+    # the delivery staging is gone; the ONE full archive stays
+    assert not any(p.name.startswith(".delivery-") for p in (data_dir / "backups").iterdir())
+    assert (data_dir / "backups" / artifact.name).is_file()
+
+
+def test_oversized_bundle_is_split_into_parts_each_uploaded(tmp_path, monkeypatch):
+    """When a bundle is still above the Telegram limit it is cut into
+    .part-NNN slices — every slice uploaded, plus the sha256 sidecar."""
+    from app.platform import backup_service, backup_store
+
+    data_dir, settings, runtime = _light_delivery_fixture(tmp_path, monkeypatch)
+    artifact = backup_store.create(data_dir=data_dir,
+                                   database_url=f"sqlite:///{data_dir / 'zagros.db'}",
+                                   panel_version="test")
+    path = backup_store.path_for(artifact.name, data_dir)
+
+    # Force a split of the ~120 KB data bundle: lower the "limit" (the gate
+    # that decides to split) and the part size.
+    monkeypatch.setattr(backup_service, "TELEGRAM_MAX_BYTES", 50_000)
+    monkeypatch.setattr(backup_store, "TELEGRAM_PART_BYTES", 40_000)
+    sent_dir = tmp_path / "captured"
+    seen, fake_send = _capture(sent_dir)
+    monkeypatch.setattr(backup_service, "send_to_telegram", fake_send)
+
+    result = backup_service.deliver(settings, path, artifact, runtime=runtime,
+                                    data_dir=str(data_dir))
+    assert result["delivered"] is True, result
+    assert result["mode"] == "bundles-split"
+    names = [name for name, _c, _p in seen]
+    parts = [n for n in names if ".part-" in n]
+    sidecars = [n for n in names if n.endswith(backup_store.PARTS_MANIFEST_SUFFIX)]
+    assert parts and sidecars
+    captions = {name: caption for name, caption, _p in seen}
+    assert any("part 1/" in c for c in captions.values())
+    # every part is at most the cap and the set is complete per bundle
+    for bundle_base in {n.rsplit(".part-", 1)[0] for n in parts}:
+        indices = sorted(n.rsplit(".part-", 1)[1] for n in parts
+                         if n.startswith(bundle_base + ".part-"))
+        assert indices == [f"{i:03d}" for i in range(len(indices))]
+        for idx in indices:
+            assert (sent_dir / f"{bundle_base}.part-{idx}").stat().st_size <= 40_000
+        # the sidecar lists every part with its sha256
+        sidecar = json.loads((sent_dir / f"{bundle_base}.parts.json")
+                             .read_text(encoding="utf-8"))
+        assert len(sidecar["parts"]) == len(indices)
+        assert all(len(entry["sha256"]) == 64 for entry in sidecar["parts"])
+    assert result["parts"] == len(names)

@@ -196,6 +196,14 @@ def _transport_params(transport: dict[str, Any], network: str,
         if isinstance(host, list):
             host = host[0] if host else None
         params["host"] = host
+    elif network in ("xhttp", "splithttp"):
+        # full 3x-ui XHTTP link shape: path/host/mode top-level, the flat
+        # x_padding_bytes param sing-box clients read, and the compact JSON
+        # `extra` blob of every bidirectional xhttpSettings field.
+        from app.utils.xhttp_link import apply_xhttp_params
+
+        xhttp = transport.get("xhttp") or transport
+        apply_xhttp_params(xhttp, params)
 
 
 def _tcp_http_header(transport: dict[str, Any], network: str) -> bool:
@@ -226,7 +234,10 @@ def share_url_for_outbound(outbound: dict[str, Any], remark: str) -> str:
         if not uuid:
             raise ShareLinkError("vless outbound lacks uuid")
         params: dict[str, Any] = {
-            "type": network, "encryption": "none",
+            "type": network,
+            # VLESS-native encryption (vlessenc): "none" when off. The value
+            # is the PUBLIC derivation of the inbound's decryption key.
+            "encryption": outbound.get("encryption") or "none",
         }
         if tls.get("enabled"):
             reality = tls.get("reality") or {}
@@ -257,7 +268,8 @@ def share_url_for_outbound(outbound: dict[str, Any], remark: str) -> str:
             host = host[0] if host else ""
         if network == "grpc":
             path = str(transport.get("service_name") or "")
-        elif network in ("ws", "httpupgrade", "http") or _tcp_http_header(transport, network):
+        elif network in ("ws", "httpupgrade", "http", "xhttp", "splithttp") \
+                or _tcp_http_header(transport, network):
             path = str(transport.get("path") or "")
         else:
             path = ""
@@ -275,6 +287,20 @@ def share_url_for_outbound(outbound: dict[str, Any], remark: str) -> str:
             "fp": ((tls.get("utls") or {}).get("fingerprint") or "")
                   if tls_on and (tls.get("utls") or {}).get("enabled") else "",
         }
+        if network in ("xhttp", "splithttp"):
+            # v2rayN's vmess xhttp shape (3x-ui applyVmessNetworkParams):
+            # `type`/`mode` carry the xhttp mode, and the bidirectional
+            # xhttp extra fields are flattened directly onto the object.
+            from app.utils.xhttp_link import build_xhttp_extra
+
+            xhttp = transport.get("xhttp") or transport
+            mode = str(xhttp.get("mode") or "auto")
+            doc["type"] = doc["mode"] = mode
+            extra = build_xhttp_extra(xhttp) or {}
+            for key, value in extra.items():
+                if key in ("headers", "xmux"):
+                    continue  # nested objects don't belong on the flat object
+                doc[key] = value
         raw = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         return "vmess://" + base64.b64encode(raw).decode("ascii")
 
@@ -354,11 +380,17 @@ def share_url_for_outbound(outbound: dict[str, Any], remark: str) -> str:
 
     if otype == "naive":
         # NaïveProxy proxy URL: naive+https://user:pass@host:port#name
-        # (the TLS name IS the host; there is no separate SNI parameter)
+        # The URI has no SNI/query parameter: its authority IS both the dial
+        # target and the TLS name. Using tls.server_name here therefore
+        # produced an unreachable link whenever the inbound advertised a
+        # certificate name that does not resolve (self-signed installs:
+        # ``naive+https://user:pass@zagros-test.local:22453``). The address
+        # must stay the real endpoint — the client then dials what the panel
+        # actually publishes, exactly like every other link.
         username, password = outbound.get("username"), outbound.get("password")
         if not username or password is None:
             raise ShareLinkError("naive outbound lacks username/password")
-        host = (tls.get("server_name") or server) if tls.get("enabled") else server
+        host = server
         auth = quote(str(username), safe="") + ":" + quote(str(password), safe="")
         return f"naive+https://{auth}@{host}:{port}#{tag}"
 

@@ -314,6 +314,14 @@ class UserModify(User):
         None, strict=True, ge=0, le=100_000)
     upload_limit_mbps: Optional[int] = Field(
         None, strict=True, ge=0, le=100_000)
+    # Issue #14: the template link could only be set at creation. A client
+    # that moves a user to another template's access (by sending that
+    # template's inbounds/core_access) could never record the new link, so a
+    # later template sync re-applied the ORIGINAL template. PATCH semantics:
+    # field omitted = no change; ``0`` = detach from the template; a positive
+    # id = record the link only (limits are NOT touched here — use
+    # /zagros/users/apply-template for a full quota/expiry rewrite).
+    template_id: Optional[int] = Field(None, ge=0)
     model_config = ConfigDict(json_schema_extra={
         "example": {
             "proxies": {
@@ -403,6 +411,12 @@ class UserModify(User):
 class UserResponse(User):
     # f-templink-1: creation template link (null = created without one)
     template_id: Optional[int] = None
+    # Issue #12: reading the multi-core grants failed for this user. The
+    # field lets a list response tell "the panel could not read this user's
+    # grants" apart from "the user has no grants" (core_access null), so a
+    # client never mistakes a read failure for a lost WireGuard/OpenVPN
+    # access and re-grants it.
+    core_access_error: bool = False
     username: str
     status: UserStatus
     used_traffic: int

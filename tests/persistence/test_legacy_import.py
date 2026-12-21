@@ -298,3 +298,93 @@ def test_alias_cipher_passes_the_response_model(panel_db):
         settings = ProxySettings.from_dict(
             ProxyTypes.Shadowsocks, {"password": "pw", "method": raw})
         assert settings.method == expected, raw
+
+
+# --------------------------------------------------------------------- #
+# the rest of the legacy store: admins, ledgers, nodes, the TLS pair
+# --------------------------------------------------------------------- #
+def test_admins_own_the_imported_users(panel_db):
+    """Marzban users carry ``admin_id``; without the admin row they have no
+    owner and the login path has no account."""
+    panel_db, import_users, _ = panel_db
+    from app.persistence.legacy_import import import_admins
+
+    from app.persistence.legacy_reader import LegacySnapshot
+
+    snap = _snapshot([_user(id=7, username="owned", admin_id=1)])
+    snap.admins = [{"id": 1, "username": "Abolfazl88", "is_sudo": True,
+                    "hashed_password": "$2b$12$abcdefghijklmnopqrstuv"}]
+
+    admins = import_admins(snap, panel_db)
+    assert admins["created"] == 1
+    report = import_users(snap, panel_db, admin_ids=admins["admin_ids"])
+    assert report["created"] == 1
+
+    with panel_db() as session:
+        from app.db.models import Admin, User
+
+        admin = session.query(Admin).filter(Admin.username == "Abolfazl88").one()
+        assert admin.is_sudo is True
+        assert admin.hashed_password.startswith("$2b$")   # login still works
+        user = session.query(User).filter(User.username == "owned").one()
+        assert user.admin_id == admin.id
+
+
+def test_the_usage_ledger_carries_lifetime_usage(panel_db):
+    """``used_traffic`` is only the current cycle: lifetime is the ledger too."""
+    panel_db, import_users, _ = panel_db
+    from app.persistence.legacy_import import import_usage_reset_logs
+
+    from app.persistence.legacy_reader import LegacySnapshot
+
+    snap = _snapshot([_user(id=2, username="abbas", used_traffic=53693503394)])
+    snap.usage_reset_logs = [
+        {"id": 1, "user_id": 2, "used_traffic_at_reset": 10738643119,
+         "reset_at": "2025-07-23 18:06:35"},
+        {"id": 2, "user_id": None, "used_traffic_at_reset": 23793648005,
+         "reset_at": "2025-07-25 19:31:37"},
+        {"id": 3, "user_id": 999, "used_traffic_at_reset": 1,
+         "reset_at": "2025-07-25 19:31:37"},
+    ]
+    import_users(snap, panel_db)
+    report = import_usage_reset_logs(snap, panel_db)
+
+    assert report["imported"] == 1
+    assert report["skipped_no_user"] == 1        # deleted user's history
+    assert report["skipped_unknown_user"] == 1   # user is not in the panel
+    with panel_db() as session:
+        from app.db.models import User
+
+        user = session.query(User).filter(User.username == "abbas").one()
+        assert user.lifetime_used_traffic == 53693503394 + 10738643119
+
+    # re-running must not double the ledger
+    again = import_usage_reset_logs(snap, panel_db)
+    assert again["imported"] == 0 and again["skipped_duplicate"] == 1
+
+
+def test_nodes_and_the_tls_pair_come_across(panel_db):
+    panel_db, _import_users, _ = panel_db
+    from app.persistence.legacy_import import import_nodes, import_tls_row
+    from app.persistence.legacy_reader import LegacySnapshot
+
+    snap = LegacySnapshot()
+    snap.nodes = [{"id": 22, "name": "Master", "address": "46.8.102.238",
+                   "port": 62050, "api_port": 62051, "status": "error",
+                   "usage_coefficient": 1.0, "uplink": 0, "downlink": 0}]
+    snap.tls = [{"id": 1, "key": "-----BEGIN PRIVATE KEY-----\nk\n",
+                 "certificate": "-----BEGIN CERTIFICATE-----\nc\n"}]
+
+    assert import_nodes(snap, panel_db)["created"] == 1
+    assert import_tls_row(snap, panel_db)["imported"] == 1
+    with panel_db() as session:
+        from app.db.models import Node, TLS
+
+        node = session.query(Node).filter(Node.name == "Master").one()
+        assert (node.address, node.port, node.api_port) == ("46.8.102.238", 62050, 62051)
+        assert node.status.value == "error"
+        assert session.query(TLS).count() == 1
+
+    # idempotent, and an existing panel TLS pair is never replaced
+    assert import_nodes(snap, panel_db)["skipped_existing"] == 1
+    assert import_tls_row(snap, panel_db)["skipped"] == 1

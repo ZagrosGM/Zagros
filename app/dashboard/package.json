@@ -8,7 +8,8 @@
     "dev": "vite --port 3000",
     "build": "tsc && vite build --outDir build --assetsDir statics && node scripts/postbuild.mjs",
     "preview": "vite preview --port 3000",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:unit": "node --test tests/*.test.cjs"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.1.0",

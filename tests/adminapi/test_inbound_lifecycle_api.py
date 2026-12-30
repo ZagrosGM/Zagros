@@ -351,5 +351,255 @@ def test_deleted_inbound_cleans_user_grants_and_save_stays_200():
     assert body_access.get(core_id) in (None, [])
 
 
+@pytest.mark.parametrize("native_core", ["xray", "sing-box"])
+def test_native_raw_clone_preview_update_delete_over_http(native_core):
+    """The dashboard's native tree payload follows the same routed transaction
+    as a flat wizard entry, without turning native credentials into flat fields.
+    """
+    import copy
+
+    core_id = f"life-{native_core}-{uuid.uuid4().hex[:6]}"
+    driver = _studio_driver(core_id)
+    if native_core == "xray":
+        native = {
+            "tag": "native-original", "protocol": "shadowsocks",
+            "listen": "127.0.0.1", "port": 12001,
+            "settings": {
+                "method": "aes-256-gcm",
+                "clients": [{
+                    "email": "alice", "password": "secret", "method": "aes-256-gcm",
+                }],
+            },
+            "streamSettings": {"network": "tcp", "security": "none"},
+            "future_raw": {"keep": True},
+        }
+        port_key = "port"
+    else:
+        native = {
+            "type": "shadowsocks", "tag": "native-original",
+            "listen": "127.0.0.1", "listen_port": 12001,
+            "method": "aes-256-gcm",
+            "users": [{"name": "alice", "password": "secret"}],
+            "future_native": {"keep": True},
+        }
+        port_key = "listen_port"
+    asyncio.run(_runtime().studio_store.save_document(
+        core_id, {"inbounds": [native]}))
+    token = _sudo_token()
+    auth = _auth(token)
+
+    cloned = copy.deepcopy(native)
+    cloned["tag"] = "native-clone"
+    cloned[port_key] = 12002
+    create_spec = {
+        "tag": "native-clone", "protocol": "shadowsocks",
+        "listen": "127.0.0.1", "port": 12002, "settings": {}, "raw": cloned,
+    }
+    preview = _client.post(
+        f"/api/zagros/studio/{core_id}/wizard/preview",
+        headers=auth, json=create_spec)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["valid"] is True, preview.json()
+    assert [row["tag"] for row in _studio_doc(core_id)["inbounds"]] == ["native-original"]
+    assert driver.docs == []
+
+    created = _client.post(
+        f"/api/zagros/studio/{core_id}/wizard/inbound",
+        headers=auth, json=create_spec)
+    assert created.status_code == 200, created.text
+    rows = _studio_doc(core_id)["inbounds"]
+    assert [row["tag"] for row in rows] == ["native-original", "native-clone"]
+    credential_key = "settings" if native_core == "xray" else "users"
+    assert rows[1][credential_key] == cloned[credential_key]
+    assert rows[1][port_key] == 12002 and driver.docs
+
+    updated = copy.deepcopy(cloned)
+    updated[port_key] = 12003
+    updated["future_edit"] = {"preserved": True}
+    update_spec = {
+        "tag": "native-clone", "protocol": "shadowsocks",
+        "listen": "127.0.0.1", "port": 12003, "settings": {}, "raw": updated,
+    }
+    update_preview = _client.post(
+        f"/api/zagros/studio/{core_id}/wizard/preview/native-clone",
+        headers=auth, json=update_spec)
+    assert update_preview.status_code == 200, update_preview.text
+    assert update_preview.json()["valid"] is True, update_preview.json()
+    assert _studio_doc(core_id)["inbounds"][1][port_key] == 12002
+
+    updated_response = _client.put(
+        f"/api/zagros/studio/{core_id}/wizard/inbound/native-clone",
+        headers=auth, json=update_spec)
+    assert updated_response.status_code == 200, updated_response.text
+    rows = _studio_doc(core_id)["inbounds"]
+    assert rows[1][port_key] == 12003
+    assert rows[1][credential_key] == cloned[credential_key]
+    assert rows[1]["future_edit"] == {"preserved": True}
+    assert rows[0] == native
+
+    deleted = _client.delete(
+        f"/api/zagros/studio/{core_id}/wizard/inbound/native-original",
+        headers=auth)
+    assert deleted.status_code == 200, deleted.text
+    rows = _studio_doc(core_id)["inbounds"]
+    assert [row["tag"] for row in rows] == ["native-clone"]
+    assert rows[0][credential_key] == cloned[credential_key]
+    assert driver.docs[-1]["inbounds"] == rows
+
+
+def test_mtproto_web_real_binary_http_preview_create_and_tagged_update(tmp_path):
+    """Exercise the routed transaction, not just a synthetic service probe.
+
+    The CDN origin is a high loopback-test port while the public Telegram
+    endpoint remains 443, so this test can run without root.  The real
+    mtg-proxy process is started by CoreManager's materialize path and its
+    actual HTTP cover endpoint is checked before and after a tagged edit.
+    """
+    import copy
+    import http.client
+    import shutil
+    import socket
+
+    from app.cores.drivers.mtproto.driver import MTProtoProxyDriver
+    from app.cores.types import CoreState
+    from tests.cores.fakes import FakeMtprotoBackend
+
+    binary = os.environ.get("MTG_BINARY") or shutil.which("mtg-proxy")
+    if not binary or not Path(binary).is_file():
+        pytest.skip("real mtg-proxy binary is not installed")
+
+    def free_port():
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return int(sock.getsockname()[1])
+
+    cover = tmp_path / "cover"
+    cover.mkdir()
+    (cover / "index.html").write_text("real-api-cover-ok", encoding="utf-8")
+    origin_port = free_port()
+    settings = {
+        "work_dir": str(tmp_path / "core"),
+        "advertise_host": "web.example.com",
+        "mtg_binary": binary,
+        "inbounds": [],
+    }
+    driver = MTProtoProxyDriver(
+        settings=settings,
+        backend=FakeMtprotoBackend(str(tmp_path / "legacy")),
+    )
+    runtime = _runtime()
+    manager = runtime.core_manager
+    old_driver = manager._drivers.get("mtproto")
+    old_state = manager._states.get("mtproto")
+    old_enabled = manager._enabled.get("mtproto")
+    old_doc = asyncio.run(runtime.studio_store.get_document("mtproto"))
+    manager.attach("mtproto", driver, enabled=True, state=CoreState.RUNNING)
+    asyncio.run(runtime.studio_store.save_document("mtproto", {"inbounds": []}))
+    token = _sudo_token()
+    body = {
+        "tag": "web-api-live", "protocol": "webproxy", "listen": "0.0.0.0",
+        "port": 443,
+        "settings": {
+            "transport": "https", "security": "cdn", "host": "web.example.com",
+            "origin_port": origin_port, "cdn": "custom",
+            "trusted_proxies": ["127.0.0.0/8"], "cover_dir": str(cover),
+            "lanes": 2,
+        },
+    }
+
+    def get_cover(port):
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+        connection.request("GET", "/", headers={"Host": "web.example.com"})
+        response = connection.getresponse()
+        payload = response.read()
+        connection.close()
+        return response.status, payload
+
+    try:
+        # Both invalid cases are rejected by the real preview route and never
+        # reach materialization or persistence.
+        no_cover = copy.deepcopy(body)
+        del no_cover["settings"]["cover_dir"]
+        response = _client.post(
+            "/api/zagros/studio/mtproto/wizard/preview",
+            headers=_auth(token), json=no_cover,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["valid"] is False
+        assert any("exactly one cover" in error
+                   for error in response.json()["errors"])
+
+        custom_public = copy.deepcopy(body)
+        custom_public["port"] = 8443
+        response = _client.post(
+            "/api/zagros/studio/mtproto/wizard/preview",
+            headers=_auth(token), json=custom_public,
+        )
+        assert response.status_code == 200, response.text
+        # Public WEB ports are editable (443 remains only the default).
+        assert response.json()["valid"] is True, response.json()
+        assert asyncio.run(runtime.studio_store.get_document("mtproto")) == {"inbounds": []}
+
+        response = _client.post(
+            "/api/zagros/studio/mtproto/wizard/preview",
+            headers=_auth(token), json=body,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["valid"] is True, response.json()
+        assert not driver._mtg_backends, "preview started a process"
+
+        response = _client.post(
+            "/api/zagros/studio/mtproto/wizard/inbound",
+            headers=_auth(token), json=body,
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["materialized"] is True
+        backend = driver._mtg_backends["web-api-live"]
+        assert backend.is_running()
+        assert Path(backend.config_path).is_file()
+        status, payload = get_cover(origin_port)
+        assert status == 200 and b"real-api-cover-ok" in payload, (status, payload[:200])
+
+        # A raw/unknown key must survive both the tagged preview and the real
+        # update; the preview itself must not change the stored origin port.
+        document = asyncio.run(runtime.studio_store.get_document("mtproto"))
+        document["inbounds"][0]["future_raw"] = {"keep": True}
+        asyncio.run(runtime.studio_store.save_document("mtproto", document))
+        updated = copy.deepcopy(body)
+        updated["settings"]["origin_port"] = free_port()
+        response = _client.post(
+            "/api/zagros/studio/mtproto/wizard/preview/web-api-live",
+            headers=_auth(token), json=updated,
+        )
+        assert response.status_code == 200, response.text
+        preview = response.json()
+        assert preview["valid"] is True, preview
+        assert preview["document"]["inbounds"][0]["future_raw"] == {"keep": True}
+        assert asyncio.run(runtime.studio_store.get_document("mtproto"))["inbounds"][0]["origin_port"] == origin_port
+
+        response = _client.put(
+            "/api/zagros/studio/mtproto/wizard/inbound/web-api-live",
+            headers=_auth(token), json=updated,
+        )
+        assert response.status_code == 200, response.text
+        new_origin = updated["settings"]["origin_port"]
+        stored = asyncio.run(runtime.studio_store.get_document("mtproto"))["inbounds"][0]
+        assert stored["origin_port"] == new_origin
+        assert stored["future_raw"] == {"keep": True}
+        status, payload = get_cover(new_origin)
+        assert status == 200 and b"real-api-cover-ok" in payload, (status, payload[:200])
+    finally:
+        asyncio.run(driver.stop())
+        if old_driver is not None:
+            manager.attach("mtproto", old_driver, enabled=old_enabled,
+                           state=old_state or CoreState.INSTALLED)
+        else:
+            manager._drivers.pop("mtproto", None)
+            manager._states.pop("mtproto", None)
+            manager._enabled.pop("mtproto", None)
+        asyncio.run(runtime.studio_store.save_document(
+            "mtproto", old_doc if old_doc is not None else {"inbounds": []}))
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))

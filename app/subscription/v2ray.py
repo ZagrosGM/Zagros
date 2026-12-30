@@ -9,6 +9,7 @@ from uuid import UUID
 
 from jinja2.exceptions import TemplateNotFound
 
+from app.cores.shadowsocks import ss2022_inbound_credentials
 from app.subscription.funcs import get_grpc_gun, get_grpc_multi
 from app.templates import render_template
 from app.utils.helpers import UUIDEncoder
@@ -150,12 +151,16 @@ class V2rayShareLink(str):
             )
 
         elif inbound["protocol"] == "shadowsocks":
+            try:
+                method, password = ss2022_inbound_credentials(inbound, settings)
+            except ValueError as exc:
+                raise ValueError(f"Shadowsocks inbound '{inbound.get('tag')}': {exc}") from exc
             link = self.shadowsocks(
                 remark=remark,
                 address=address,
                 port=inbound["port"],
-                password=settings["password"],
-                method=settings["method"],
+                password=password,
+                method=method,
             )
         else:
             return
@@ -1068,10 +1073,14 @@ class V2rayJsonConfig(str):
                                                       password=settings['password'])
 
         elif inbound['protocol'] == 'shadowsocks':
+            try:
+                method, password = ss2022_inbound_credentials(inbound, settings)
+            except ValueError as exc:
+                raise ValueError(f"Shadowsocks inbound '{inbound.get('tag')}': {exc}") from exc
             outbound["settings"] = self.shadowsocks_config(address=address,
                                                            port=port,
-                                                           password=settings['password'],
-                                                           method=settings['method'])
+                                                           password=password,
+                                                           method=method)
 
         outbounds = [outbound]
         dialer_proxy = ''

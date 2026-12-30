@@ -124,6 +124,17 @@ class Outbound(BaseModel):
         }:
             raise ValueError(
                 f"Outbound '{self.name}': kind={self.kind.value} has no Xray policy runtime")
+        if self.kind is OutboundKind.SHADOWSOCKS and self.settings.get("method") not in (None, ""):
+            # Outbound support is engine- and direction-specific.  An
+            # unpinned legacy row is checked against the union because the
+            # policy manager may still auto-select its execution core.
+            from app.cores.shadowsocks import valid_ss_outbound_method
+
+            if not valid_ss_outbound_method(policy_core or None, self.settings["method"]):
+                raise ValueError(
+                    f"Outbound '{self.name}': Shadowsocks method "
+                    f"'{self.settings['method']}' is not supported by "
+                    f"{policy_core or 'the available outbound engines'}")
         if self.kind in (
             OutboundKind.SOCKS, OutboundKind.HTTP, OutboundKind.VLESS,
             OutboundKind.VMESS, OutboundKind.TROJAN, OutboundKind.SHADOWSOCKS,

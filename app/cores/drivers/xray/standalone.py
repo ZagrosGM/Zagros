@@ -22,6 +22,11 @@ from pathlib import Path
 from typing import Any
 
 from app.cores.exceptions import CoreError
+from app.cores.shadowsocks import (
+    ensure_ss2022_multi_user,
+    is_ss2022_method,
+    ss2022_user_client,
+)
 from app.cores.types import CoreMetrics
 from app.cores.drivers.xray.backend import XrayUsageStat
 
@@ -120,6 +125,28 @@ class StandaloneXrayBackend:
             if len(set(tags)) != len(tags):
                 raise CoreError(f"xray {label} tags must be unique")
 
+    @staticmethod
+    def _normalize_ss2022(document: dict[str, Any]) -> bool:
+        """Persist any newly required multi-user bootstrap row.
+
+        Runtime-only normalization is not enough for an existing boot seed:
+        every process start would otherwise generate a fresh internal key.
+        Returns whether the source document changed.
+        """
+        changed = False
+        for inbound in document.get("inbounds") or []:
+            if not isinstance(inbound, dict) or inbound.get("protocol") != "shadowsocks":
+                continue
+            before = copy.deepcopy(inbound)
+            try:
+                ensure_ss2022_multi_user(inbound)
+            except ValueError as exc:
+                raise CoreError(
+                    f"SS-2022 inbound '{inbound.get('tag')}': {exc}"
+                ) from exc
+            changed = changed or inbound != before
+        return changed
+
     def _write(self, document: dict[str, Any]) -> None:
         self._validate(document)
         self._config.parent.mkdir(parents=True, exist_ok=True)
@@ -131,6 +158,7 @@ class StandaloneXrayBackend:
     def _runtime_document(self) -> dict[str, Any]:
         document = copy.deepcopy(self._read())
         self._validate(document, require_inbound=True)
+        self._normalize_ss2022(document)
         document["api"] = {
             "tag": "API",
             "services": ["HandlerService", "StatsService", "LoggerService"],
@@ -178,6 +206,9 @@ class StandaloneXrayBackend:
                 raise CoreError("standalone xray is already running")
             if not self._executable.is_file() or not os.access(self._executable, os.X_OK):
                 raise CoreError(f"xray binary is not executable: {self._executable}")
+            document = self._read()
+            if self._normalize_ss2022(document):
+                self._write(document)
             self._write_runtime()
             env = dict(os.environ)
             env["XRAY_LOCATION_ASSET"] = str(self._assets)
@@ -251,12 +282,31 @@ class StandaloneXrayBackend:
         result: dict[str, dict[str, Any]] = {}
         for row in self._read().get("inbounds", []):
             stream = row.get("streamSettings") or {}
-            result[str(row["tag"])] = {
+            info = {
                 "tag": row["tag"], "protocol": row.get("protocol"),
                 "port": row.get("port"), "network": stream.get("network", "tcp"),
                 "tls": stream.get("security", "none"),
                 "host": [], "sni": [], "path": "", "header_type": "",
             }
+            native_settings = row.get("settings") or {}
+            if row.get("protocol") == "shadowsocks":
+                method = str(
+                    native_settings.get("method") or row.get("method") or ""
+                ).strip().lower()
+                if method:
+                    info["method"] = method
+                if is_ss2022_method(method):
+                    server_key = (
+                        native_settings.get("password")
+                        or native_settings.get("key")
+                        or row.get("password") or row.get("key")
+                    )
+                    if server_key:
+                        info["password"] = server_key
+                    info["ss2022_multi_user"] = (
+                        "clients" in native_settings or "users" in native_settings
+                    )
+            result[str(row["tag"])] = info
         return result
 
     def host_options(self, tag: str) -> Sequence[dict[str, Any]]:
@@ -266,6 +316,7 @@ class StandaloneXrayBackend:
         with self._lock:
             document = self._read()
             operation(document)
+            self._normalize_ss2022(document)
             self._write(document)
             if self.is_running():
                 self.restart()
@@ -273,6 +324,7 @@ class StandaloneXrayBackend:
     def apply_config_document(self, document: dict[str, Any]) -> None:
         with self._lock:
             candidate = copy.deepcopy(document)
+            self._normalize_ss2022(candidate)
             self._validate(candidate, require_inbound=True)
             # f-routingfix-3: a fresh inbound document never carries the
             # routing plane. Re-apply the persisted managed outbounds + rules
@@ -305,7 +357,22 @@ class StandaloneXrayBackend:
                             if row.get("tag") == tag), None)
             if inbound is None or inbound.get("protocol") != protocol:
                 raise CoreError(f"xray inbound '{tag}' does not serve {protocol}")
-            clients = inbound.setdefault("settings", {}).setdefault("clients", [])
+            native_settings = inbound.setdefault("settings", {})
+            listener_method = str(native_settings.get("method") or "").strip().lower()
+            server_key = native_settings.get("password") or native_settings.get("key")
+            settings = dict(settings)
+            if protocol == "shadowsocks" and is_ss2022_method(listener_method):
+                if not server_key:
+                    raise CoreError(f"SS-2022 inbound '{tag}' has no server iPSK")
+                try:
+                    settings = ss2022_user_client(settings, listener_method, server_key)
+                except ValueError as exc:
+                    raise CoreError(str(exc)) from exc
+            elif protocol == "shadowsocks" and is_ss2022_method(settings.get("method")):
+                if not listener_method:
+                    raise CoreError(f"SS-2022 user '{email}' needs an SS-2022 listener")
+                settings["method"] = listener_method
+            clients = native_settings.setdefault("clients", [])
             clients[:] = [row for row in clients if row.get("email") != email]
             clients.append({**settings, "email": email})
         self._mutate(add)

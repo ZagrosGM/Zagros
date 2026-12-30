@@ -266,5 +266,86 @@ def test_softether_wizard_is_capability_aware_and_psk_is_secure_default():
             next(p for p in first["protocols"] if p["id"] == proto)["transports"][0])
 
 
+def test_shadowsocks_cipher_is_a_required_general_field_on_both_cores():
+    """The creation form must not hide the cipher in an advanced-only pane.
+
+    The screenshot that prompted this work was an Xray *edit* prefill failure,
+    not a missing creation field. Pin the actual creation contract separately:
+    both cores expose a required method in General, with their own supported
+    cipher sets and an explicit distinction from outer TLS/REALITY.
+    """
+    for core, expected in (
+        ("xray", {"aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
+                  "xchacha20-ietf-poly1305", "2022-blake3-aes-128-gcm",
+                  "2022-blake3-aes-256-gcm"}),
+        ("sing-box", {"2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm",
+                      "aes-128-gcm", "aes-192-gcm", "aes-256-gcm",
+                      "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305"}),
+    ):
+        protocol = next(p for p in blueprint_for(core)["protocols"]
+                        if p["id"] == "shadowsocks")
+        cells = [s for t in protocol["transports"] for s in t["securities"]]
+        assert cells
+        for security in cells:
+            method = next(f for f in security["fields"] if f["key"] == "method")
+            assert method["required"] is True
+            assert method["section"] == "general"
+            assert set(method["options"]) == expected
+            assert "outer transport security" in method["help"]
+
+
+def _shadowsocks_methods(core: str) -> list[str]:
+    transport = _cell(core, "shadowsocks", "tcp")
+    return next(
+        field["options"]
+        for security in transport["securities"]
+        for field in security["fields"]
+        if field["key"] == "method"
+    )
+
+
+def test_shadowsocks_blueprint_matches_verified_panel_account_matrix():
+    assert set(_shadowsocks_methods("xray")) == {
+        "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
+        "xchacha20-ietf-poly1305", "2022-blake3-aes-128-gcm",
+        "2022-blake3-aes-256-gcm",
+    }
+    assert set(_shadowsocks_methods("sing-box")) == {
+        "aes-128-gcm", "aes-192-gcm", "aes-256-gcm",
+        "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305",
+        "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm",
+    }
+    for core in ("xray", "sing-box"):
+        methods = _shadowsocks_methods(core)
+        assert "ivCheck" not in methods
+        assert "2022-blake3-chacha20-poly1305" not in methods
+
+
+def test_web_blueprint_port_is_editable_and_cover_source_is_explicit():
+    bp = blueprint_for("mtproto")
+    web = next(p for p in bp["protocols"] if p["id"] == "webproxy")
+    assert web["default_port"] == 443
+    assert web["fixed_port"] is False
+    fields = {
+        field["key"]: field
+        for transport in web["transports"]
+        for security in transport["securities"]
+        for field in security["fields"]
+    }
+    # The controller is part of the flat WEB document now.  Older rows without
+    # it are inferred by the dashboard from their concrete cover field; it must
+    # not be discarded as a UI-only value on save.
+    assert not fields["cover_source"].get("ui_only", False)
+    assert fields["cover_source"]["default"] == "directory"
+    assert fields["cover_dir"]["depends_on"] == {"cover_source": ["directory"]}
+    assert fields["cover_upstream"]["depends_on"] == {"cover_source": ["upstream"]}
+    # Both inputs are editable, prefilled values rather than placeholder-only
+    # prompts.  The depends_on rules ensure the UI submits exactly one of them.
+    assert fields["cover_dir"]["default"] == "/var/lib/zagros/web-cover"
+    assert fields["cover_upstream"]["default"] == "https://example.com/"
+    assert fields["cover_dir"]["type"] == "string"
+    assert fields["cover_upstream"]["type"] == "string"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))

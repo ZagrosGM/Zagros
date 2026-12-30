@@ -106,6 +106,40 @@ def test_singbox_shadowsocks_has_no_transport_or_tls(tmp_path):
     assert ib["type"] == "shadowsocks"
 
 
+def test_singbox_native_port_alias_survives_studio_edit_and_materialization(tmp_path):
+    from app.studio.service import ConfigStudioService, InboundSpec, InMemoryStudioStore
+
+    driver = _singbox(tmp_path, stats_enabled=False)
+    driver._backend._running = False
+    account = _acct("alice", "shadowsocks", password="secret")
+    driver._accounts[account.account_id] = account
+    native = {
+        "type": "shadowsocks", "tag": "ss-legacy", "listen": "0.0.0.0",
+        "port": 8388, "method": "aes-256-gcm",
+        "users": [{"name": "old", "password": "old"}],
+    }
+    store = InMemoryStudioStore()
+    asyncio.run(store.save_document("sing-box", {"inbounds": [native]}))
+    service = ConfigStudioService(store)
+    spec = InboundSpec(
+        tag="ss-legacy", protocol="shadowsocks", listen="0.0.0.0", port=8389,
+        settings={}, preserve_existing=True,
+    )
+    result = asyncio.run(service.wizard_update(
+        driver, "ss-legacy", spec, materialize=driver.apply_studio_document))
+    assert result.valid, result.errors
+
+    # The Studio document retains its original raw representation; only the
+    # binary-facing native document uses sing-box's required key.
+    stored = asyncio.run(store.get_document("sing-box"))["inbounds"][0]
+    assert stored["port"] == 8389 and "listen_port" not in stored
+    rendered = driver._backend.applied[-1]["inbounds"]
+    assert len(rendered) == 1
+    assert rendered[0]["listen_port"] == 8389 and "port" not in rendered[0]
+    assert rendered[0]["method"] == "aes-256-gcm"
+    assert rendered[0]["users"] == [{"name": "1.alice", "password": "secret"}]
+
+
 def test_singbox_reality_only_vless_trojan(tmp_path):
     d = _singbox(tmp_path)
     with pytest.raises(CoreError, match="VLESS/Trojan"):
@@ -141,6 +175,182 @@ def test_singbox_ss_method_whitelist(tmp_path):
     with pytest.raises(CoreError, match="does not implement"):
         d._ss_checked_method("aes-128-cfb")
     assert d._ss_checked_method("2022-blake3-aes-256-gcm")
+
+
+def test_singbox_mixed_ss_listeners_derive_psk_per_cipher_without_mutating_account(tmp_path):
+    d = _singbox(tmp_path, ss_method="aes-128-gcm", stats_enabled=False)
+    account = _acct("alice", "shadowsocks", password="legacy-token")
+    d._accounts[account.account_id] = account
+    d._studio_doc = {"inbounds": [
+        {"tag": "ss-classic", "protocol": "shadowsocks", "port": 8388,
+         "method": "aes-128-gcm"},
+        {"tag": "ss-2022", "protocol": "shadowsocks", "port": 8389,
+         "method": "2022-blake3-aes-128-gcm"},
+    ]}
+    rendered = {item["tag"]: item for item in d._merge_studio_inbounds()}
+    assert rendered["ss-classic"]["users"][0]["password"] == "legacy-token"
+    expected = base64.b64encode(hashlib.sha256(b"legacy-token").digest()[:16]).decode()
+    assert rendered["ss-2022"]["users"][0]["password"] == expected
+    assert len(base64.b64decode(rendered["ss-2022"]["password"])) == 16
+    # The account's persisted/source secret is not rewritten by rendering.
+    assert account.settings["password"] == "legacy-token"
+
+
+def test_singbox_shadowsocks_delivery_separates_classic_password_from_2022_ipsk(tmp_path):
+    d = _singbox(
+        tmp_path, ss_method="aes-128-gcm", stats_enabled=False,
+        advertise_host="vpn.example.com",
+    )
+    account = _acct(
+        "alice", "shadowsocks", password="legacy-token",
+        inbound_tags=["ss-classic", "ss-2022"],
+    )
+    d._accounts[account.account_id] = account
+    d._studio_doc = {"inbounds": [
+        {"tag": "ss-classic", "protocol": "shadowsocks", "port": 8388,
+         "method": "aes-128-gcm"},
+        {"tag": "ss-2022", "protocol": "shadowsocks", "port": 8389,
+         "method": "2022-blake3-aes-128-gcm"},
+    ]}
+    rendered = {item["tag"]: item for item in d._merge_studio_inbounds()}
+    classic = d._compose_outbound(
+        account, "ss-classic", rendered["ss-classic"], {},
+    )
+    assert classic["password"] == "legacy-token"
+    ss2022 = d._compose_outbound(
+        account, "ss-2022", rendered["ss-2022"], {},
+    )
+    expected = base64.b64encode(hashlib.sha256(b"legacy-token").digest()[:16]).decode()
+    assert ss2022["password"] == f"{rendered['ss-2022']['password']}:{expected}"
+
+    # Manual entry uses the same per-listener uPSK and exposes iPSK separately.
+    only_2022 = account.model_copy(update={"settings": {
+        **account.settings, "inbound_tags": ["ss-2022"],
+    }})
+    profile = asyncio.run(d.describe_delivery(only_2022))
+    fields = {
+        field.key: field.value
+        for artifact in profile.sections[0].artifacts
+        for field in artifact.fields
+    }
+    assert fields["password"] == expected
+    assert fields["ipsk"] == rendered["ss-2022"]["password"]
+    assert account.settings["password"] == "legacy-token"
+
+
+def test_singbox_native_classic_password_is_not_treated_as_ipsk(tmp_path):
+    d = _singbox(
+        tmp_path, stats_enabled=False, advertise_host="vpn.example.com",
+    )
+    account = _acct("alice", "shadowsocks", password="panel-secret")
+    d._accounts[account.account_id] = account
+    native = {
+        "type": "shadowsocks", "tag": "native-ss", "listen": "0.0.0.0",
+        "listen_port": 8388, "method": "aes-128-gcm", "password": "native-secret",
+    }
+    d._studio_doc = {"inbounds": [native]}
+    rendered = d._merge_studio_inbounds()[0]
+    outbound = d._compose_outbound(account, "native-ss", rendered, {})
+    assert outbound["password"] == "panel-secret"
+    assert ":" not in outbound["password"]
+
+
+def test_singbox_native_shadowsocks_listener_is_not_dropped_without_panel_users(tmp_path):
+    d = _singbox(tmp_path, stats_enabled=False)
+    native = {
+        "type": "shadowsocks", "tag": "native-ss", "listen": "0.0.0.0",
+        "listen_port": 8388, "method": "aes-128-gcm", "password": "native-secret",
+    }
+    d._studio_doc = {"inbounds": [native]}
+    rendered = d._merge_studio_inbounds()
+    assert len(rendered) == 1
+    assert rendered[0]["tag"] == "native-ss"
+    assert rendered[0]["password"] == "native-secret"
+    assert rendered[0]["listen_port"] == 8388
+
+
+def test_singbox_native_raw_edit_applies_method_aware_users(tmp_path):
+    from app.studio.service import ConfigStudioService, InboundSpec, InMemoryStudioStore
+
+    d = _singbox(tmp_path, ss_method="aes-128-gcm", stats_enabled=False)
+    d._backend._running = False
+    account = _acct("alice", "shadowsocks", password="legacy-token")
+    d._accounts[account.account_id] = account
+    native = {
+        "type": "shadowsocks", "tag": "ss-native", "listen": "0.0.0.0",
+        "listen_port": 8388, "method": "aes-128-gcm",
+        "users": [{"name": "old", "password": "old"}],
+    }
+    store = InMemoryStudioStore()
+    asyncio.run(store.save_document("sing-box", {"inbounds": [native]}))
+    service = ConfigStudioService(store)
+    raw = {
+        **native, "listen_port": 8390, "method": "2022-blake3-aes-128-gcm",
+        "users": [{"name": "old", "password": "old"}],
+    }
+    result = asyncio.run(service.wizard_update(
+        d, "ss-native",
+        InboundSpec(tag="ss-native", protocol="shadowsocks", listen="0.0.0.0",
+                    port=8390, raw=raw),
+        materialize=d.apply_studio_document,
+    ))
+    assert result.valid, result.errors
+    rendered = d._backend.applied[-1]["inbounds"][0]
+    assert rendered["listen_port"] == 8390
+    assert rendered["method"] == "2022-blake3-aes-128-gcm"
+    expected = base64.b64encode(hashlib.sha256(b"legacy-token").digest()[:16]).decode()
+    assert rendered["users"] == [{"name": account.account_id, "password": expected}]
+    assert len(base64.b64decode(rendered["password"])) == 16
+    assert account.settings["password"] == "legacy-token"
+
+
+def test_singbox_failed_render_restores_previous_studio_document(tmp_path):
+    d = _singbox(tmp_path, stats_enabled=False)
+    d._backend._running = False
+    good = {"inbounds": [{
+        "type": "shadowsocks", "tag": "good", "listen": "127.0.0.1",
+        "listen_port": 18388, "method": "aes-256-gcm", "password": "secret",
+    }]}
+    asyncio.run(d.apply_studio_document(good))
+    bad = {"inbounds": [{
+        "tag": "bad", "protocol": "vless", "listen": "127.0.0.1",
+        "port": 18389, "transport": "tcp", "security": "none",
+        "not_translatable": True,
+    }]}
+    with pytest.raises(CoreError, match="not translatable"):
+        asyncio.run(d.apply_studio_document(bad))
+    assert d._studio_doc == good
+    assert d.render_config()["inbounds"][0]["tag"] == "good"
+
+
+def test_singbox_backend_rejection_restores_previous_studio_document(tmp_path):
+    class RejectingBackend(_SBFakeBackend):
+        def apply_config(self, config):
+            if any(item.get("tag") == "bad" for item in config.get("inbounds", [])):
+                raise CoreError("backend rejected candidate")
+            super().apply_config(config)
+
+    backend = RejectingBackend()
+    backend._running = False
+    from app.cores.drivers.singbox.driver import SingBoxDriver
+    d = SingBoxDriver(
+        settings={"work_dir": str(tmp_path), "stats_enabled": False},
+        backend=backend,
+    )
+    good = {"inbounds": [{
+        "type": "shadowsocks", "tag": "good", "listen": "127.0.0.1",
+        "listen_port": 18388, "method": "aes-256-gcm", "password": "secret",
+    }]}
+    asyncio.run(d.apply_studio_document(good))
+    bad = {"inbounds": [{
+        "type": "shadowsocks", "tag": "bad", "listen": "127.0.0.1",
+        "listen_port": 18389, "method": "aes-128-cfb", "password": "secret",
+    }]}
+    with pytest.raises(CoreError, match="backend rejected candidate"):
+        asyncio.run(d.apply_studio_document(bad))
+    assert d._studio_doc == good
+    assert [item["tag"] for item in backend.applied[-1]["inbounds"]] == ["good"]
+    assert d.render_config()["inbounds"][0]["tag"] == "good"
 
 
 def test_singbox_ss2022_ipsk_persisted_0600(tmp_path):
@@ -1122,6 +1332,27 @@ def _xr_translate(driver, **entry):
     base = {"tag": "t1", "listen": "0.0.0.0", "port": 1443}
     base.update(entry)
     return driver._studio_entry_to_native(base)
+
+
+def test_xray_native_shadowsocks_apply_does_not_retranslate_nested_settings():
+    from app.cores.drivers.xray.driver import XrayDriver
+
+    class Backend:
+        document = None
+
+        def apply_config_document(self, document):
+            self.document = document
+
+    backend = Backend()
+    driver = XrayDriver(settings={"cert_dir": "/tmp/zagros-test-certs"}, backend=backend)
+    native = {
+        "tag": "Shadowsocks TCP", "protocol": "shadowsocks", "listen": "0.0.0.0",
+        "port": 1081,
+        "settings": {"clients": [{"address": "127.0.0.1", "method": "aes-128-gcm"}]},
+        "streamSettings": {"network": "tcp", "security": "none"},
+    }
+    asyncio.run(driver.apply_studio_document({"inbounds": [native]}))
+    assert backend.document["inbounds"] == [native]
 
 
 # ---- xray: ws headers / grpc multiMode / RAW-TCP http camouflage ----

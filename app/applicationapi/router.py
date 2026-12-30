@@ -237,8 +237,12 @@ async def revoke_device(device_id: str, body: DeviceRevokeBody,
 async def list_configs(request: Request, runtime=Depends(get_runtime)):
     try:
         signed = await _signed_request(request)
+        settings = await runtime.portal_settings.get_portal_settings()
+        delivery_context = runtime.portal.delivery_context(
+            settings, request.url.hostname)
         return await runtime.application_resources.list_configs(
-            signed=signed, access_token=_access_token(request))
+            signed=signed, access_token=_access_token(request),
+            delivery_context=delivery_context)
     except ApplicationApiError as exc:
         raise _error(exc) from exc
 

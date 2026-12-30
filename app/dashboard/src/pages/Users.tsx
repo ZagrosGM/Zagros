@@ -29,6 +29,10 @@ type CoreAccountCred = {
   credentials: Record<string, unknown>;
 };
 
+// Match the backend's accepted legacy spellings as well as the canonical id.
+const isWebProtocol = (value: unknown) =>
+  String(value ?? "").toLowerCase().replace(/[-_]/g, "") === "webproxy";
+
 const STATUS_TONE: Record<UserStatus, "ok" | "muted" | "warn" | "danger" | "info"> = {
   active: "ok", disabled: "muted", limited: "warn", expired: "danger", on_hold: "info",
 };
@@ -1499,36 +1503,61 @@ function DeleteByStatusDialog({
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState("");
+  const previewSequence = useRef(0);
 
   const checkPreview = async (st: string) => {
+    const sequence = ++previewSequence.current;
     setLoadingPreview(true);
+    setMatchingCount(null);
     setError("");
     try {
       const res = await api.post<{ ok: boolean; matching_count: number }>(
         "/zagros/users/delete-by-status",
         { status: st, confirm: false }
       );
-      setMatchingCount(res.matching_count);
+      if (sequence === previewSequence.current) setMatchingCount(res.matching_count);
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : t("common.error"));
+      if (sequence === previewSequence.current) {
+        setMatchingCount(null);
+        setError(e instanceof ApiError ? e.message : t("common.error"));
+      }
     } finally {
-      setLoadingPreview(false);
+      if (sequence === previewSequence.current) setLoadingPreview(false);
     }
   };
 
   useEffect(() => {
-    if (open) checkPreview(selectedStatus);
+    if (open) {
+      void checkPreview(selectedStatus);
+    } else {
+      previewSequence.current += 1;
+      setMatchingCount(null);
+      setLoadingPreview(false);
+    }
   }, [open, selectedStatus]);
 
   const executeDelete = async () => {
+    const statusAtDelete = selectedStatus;
     setDeleting(true);
     setError("");
     try {
-      const res = await api.post<{ ok: boolean; deleted_count: number }>(
+      const res = await api.post<{
+        ok: boolean; deleted_count: number;
+        errors?: { username: string; error: string }[];
+      }>(
         "/zagros/users/delete-by-status",
-        { status: selectedStatus, confirm: true }
+        { status: statusAtDelete, confirm: true }
       );
-      toast.ok(`Deleted ${res.deleted_count} user(s) with status "${selectedStatus}"`);
+      if (!res.ok) {
+        const detail = (res.errors ?? [])
+          .map((item) => `${item.username}: ${item.error}`).join("; ")
+          || "some users could not be deleted";
+        setError(`Deleted ${res.deleted_count} user(s); ${detail}`);
+        setMatchingCount(null);
+        onDeleted();
+        return;
+      }
+      toast.ok(`Deleted ${res.deleted_count} user(s) with status "${statusAtDelete}"`);
       onDeleted();
       onClose();
     } catch (e) {
@@ -1550,7 +1579,7 @@ function DeleteByStatusDialog({
             variant="danger"
             onClick={executeDelete}
             loading={deleting}
-            disabled={loadingPreview || matchingCount === null || matchingCount === 0}
+            disabled={deleting || loadingPreview || !!error || matchingCount === null || matchingCount === 0}
           >
             <Trash2 size={14} /> Delete {matchingCount !== null ? digits(String(matchingCount)) : "0"} {selectedStatus} User(s)
           </Button>
@@ -1559,7 +1588,8 @@ function DeleteByStatusDialog({
     >
       <div className="space-y-4">
         <Field label={t("Select Status")}>
-          <Select value={selectedStatus} onChange={(e) => setSelectedStatus(e.target.value)}>
+          <Select value={selectedStatus} disabled={deleting || loadingPreview}
+            onChange={(e) => setSelectedStatus(e.target.value)}>
             {ALL_STATUSES.map((s) => (
               <option key={s} value={s}>{s}</option>
             ))}
@@ -1670,7 +1700,7 @@ function CredDialog({ user, onClose }: { user: User; onClose: () => void }) {
                         <Button variant="ghost" size="sm" onClick={async () => { await copyText(secret); toast.ok("copied"); }}>
                           <Copy size={12} />{t("common.copy")}
                         </Button>
-                        {acc.core_id === "mtproto" && (
+                        {acc.core_id === "mtproto" && !isWebProtocol(acc.protocol) && (
                           <Button variant="ghost" size="sm" loading={busy === `tag:${acc.account_id}`}
                             onClick={() => { setAdTagFor(key); setAdTagValue(tag); }}>
                             {t("ad tag")}
@@ -1685,8 +1715,31 @@ function CredDialog({ user, onClose }: { user: User; onClose: () => void }) {
                     <p className="mt-2 break-all rounded-lg bg-surface-3 px-2.5 py-1.5 font-mono text-[11px] text-content-2" dir="ltr">
                       {shown ? secret : "•".repeat(Math.min(28, Math.max(secret.length, 8)))}
                     </p>
-                    {tag && <p className="mt-1 font-mono text-[11px] text-content-3" dir="ltr">ad_tag: {tag}</p>}
-                    {adTagFor === key && (
+                    {tag && !isWebProtocol(acc.protocol) && (
+                      <p className="mt-1 font-mono text-[11px] text-content-3" dir="ltr">ad_tag: {tag}</p>
+                    )}
+                    {isWebProtocol(acc.protocol) && (
+                      <div className="mt-2 space-y-1 text-[11px]">
+                        {typeof acc.credentials.hostname === "string" && acc.credentials.hostname && (
+                          <p className="break-all font-mono text-content-2" dir="ltr">
+                            hostname: {acc.credentials.hostname}
+                          </p>
+                        )}
+                        {typeof acc.credentials.tg_url === "string" && acc.credentials.tg_url && (
+                          <a className="inline-flex items-center gap-1 text-brand hover:underline" href={acc.credentials.tg_url}>
+                            <ExternalLink size={12} />Open in Telegram
+                          </a>
+                        )}
+                        <p className="text-content-3">Telegram WEB uses the dd secret and hostname; no TCP port or ss:// link.</p>
+      </div>
+    )}
+    {!isWebProtocol(acc.protocol) && typeof acc.credentials.tg_url === "string"
+      && acc.credentials.tg_url && (
+      <a className="mt-2 inline-flex items-center gap-1 text-brand hover:underline" href={acc.credentials.tg_url}>
+        <ExternalLink size={12} />Open in Telegram
+      </a>
+    )}
+    {adTagFor === key && !isWebProtocol(acc.protocol) && (
                       <div className="mt-2 flex items-center gap-1.5">
                         <Input dir="ltr" value={adTagValue} placeholder="32-hex promoted-channel tag (empty = clear)"
                           onChange={(e) => setAdTagValue(e.target.value)} />

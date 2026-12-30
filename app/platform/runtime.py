@@ -736,6 +736,12 @@ class PlatformRuntime:
                     enabled=stored_enabled and str(owner.status) == "active",
                     settings=settings,
                 )
+                from app.cores.drivers.mtproto.mtg_backend import is_web_protocol
+
+                if is_web_protocol(account.protocol) or is_web_protocol(
+                        account.settings.get("protocol") or account.settings.get("type")):
+                    from app.platform.provisioning import _apply_mtproto_web_policy
+                    _apply_mtproto_web_policy(owner, account)
                 accounts.append(account)
                 # ``before`` must be the RAW stored value: the write-back
                 # below compares against it, so a repaired credential (e.g.

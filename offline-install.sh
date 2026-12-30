@@ -59,7 +59,7 @@ install_system_packages() {
     DEBIAN_FRONTEND=noninteractive apt-get update -qq || true
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates curl openssl jq python3 iproute2 iptables nftables procps \
-      conntrack wireguard-tools openvpn openssh-client 2>/dev/null || \
+      conntrack wireguard-tools openvpn openssh-client libc6 libgcc-s1 2>/dev/null || \
       log_warn "Some optional system packages could not be installed."
   else
     log_warn "apt-get not found; skipping optional system package installation."

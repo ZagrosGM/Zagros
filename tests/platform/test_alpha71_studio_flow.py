@@ -15,6 +15,7 @@ Covers the six defects filed against Studio/User management:
 from __future__ import annotations
 
 import asyncio
+import base64
 import copy
 import json
 import logging
@@ -318,13 +319,18 @@ def test_xray_trojan_needs_tls(tmp_path):
              "security": "none"}]}))
 
 
-def test_xray_ss2022_points_at_singbox(tmp_path):
+def test_xray_ss2022_materializes_and_reuses_persistent_ipsk(tmp_path):
     d = _xray_driver(tmp_path)
-    with pytest.raises(CoreError) as ei:
-        asyncio.run(d.apply_studio_document({"inbounds": [
-            {"tag": "ss2", "protocol": "shadowsocks", "port": 8388,
-             "method": "2022-blake3-aes-128-gcm"}]}))
-    assert "sing-box" in str(ei.value)
+    entry = {"tag": "ss2", "protocol": "shadowsocks", "port": 8388,
+             "method": "2022-blake3-aes-128-gcm"}
+    first = _apply_doc(d, [entry])["inbounds"][0]["settings"]
+    assert first["method"] == "2022-blake3-aes-128-gcm"
+    assert len(base64.b64decode(first["password"])) == 16
+    key_path = tmp_path / ".ss-2022-psk-16"
+    assert key_path.exists()
+    assert oct(key_path.stat().st_mode & 0o777) == "0o600"
+    second = _apply_doc(d, [entry])["inbounds"][0]["settings"]
+    assert second["password"] == first["password"]
 
 
 def test_xray_tls_self_signed_materialization(tmp_path):
@@ -513,6 +519,35 @@ def test_apply_config_document_reloads_live_catalog_identity(tmp_path, monkeypat
     assert b._mod.core.restarts == [{"merged": True}]
 
 
+def test_apply_ss2022_persists_bootstrap_for_next_process(tmp_path, monkeypatch):
+    import config as _host_cfg
+    from app.cores.shadowsocks import SS2022_BOOTSTRAP_EMAIL
+    from app.xray.config import XRayConfig
+
+    target = tmp_path / "xray_config.json"
+    monkeypatch.setattr(_host_cfg, "XRAY_JSON", str(target), raising=False)
+    document = _valid_doc()
+    document["inbounds"] = [{
+        "tag": "ss-2022", "listen": "127.0.0.1", "port": 8388,
+        "protocol": "shadowsocks",
+        "settings": {
+            "method": "2022-blake3-aes-128-gcm",
+            "password": base64.b64encode(b"i" * 16).decode(),
+            "clients": [],
+        },
+        "streamSettings": {"network": "tcp", "security": "none"},
+    }]
+    backend = _backend_with_mod()
+    backend.apply_config_document(document)
+    on_disk = json.loads(target.read_text())
+    rows = on_disk["inbounds"][0]["settings"]["clients"]
+    assert len(rows) == 1 and rows[0]["email"] == SS2022_BOOTSTRAP_EMAIL
+    # Re-reading the boot seed must not generate a second random account.
+    restarted = XRayConfig(target)
+    restarted_rows = restarted.get_inbound("ss-2022")["settings"]["clients"]
+    assert restarted_rows == rows
+
+
 def test_apply_config_document_invalid_doc_touches_nothing(tmp_path, monkeypatch):
     import config as _host_cfg
 
@@ -599,12 +634,15 @@ def test_xray_blueprint_matrix():
     # trojan never offers security none
     for tr in protos["trojan"]["transports"]:
         assert all(s["id"] != "none" for s in tr["securities"])
-    # shadowsocks classic ciphers only (ss-2022 lives on the sing-box core)
+    # Xray multi-user supports classic AEAD plus the two AES SS-2022 methods;
+    # 2022-ChaCha is deliberately not in the account list.
     ss_fields = [f for tr_ in protos["shadowsocks"]["transports"]
                  for s_ in tr_["securities"] for f in s_["fields"]
                  if f["key"] == "method"]
     for f in ss_fields:
-        assert not any(o.startswith("2022-") for o in f["options"])
+        assert "2022-blake3-aes-128-gcm" in f["options"]
+        assert "2022-blake3-aes-256-gcm" in f["options"]
+        assert "2022-blake3-chacha20-poly1305" not in f["options"]
     # no removed transports anywhere in the matrix
     for proto in protos.values():
         for tr in proto["transports"]:

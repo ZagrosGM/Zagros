@@ -13,6 +13,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 # --- import shim: load `app.cores` without executing app/__init__.py --------
 ROOT = Path(__file__).resolve().parents[2]
 if "app" not in sys.modules:
@@ -213,6 +215,38 @@ def test_shadowsocks_legacy_alias_is_canonicalised_on_create() -> None:
     _tag, protocol, _email, settings = backend.added[0]
     assert protocol == "shadowsocks"
     assert settings["method"] == "chacha20-ietf-poly1305"
+
+
+def test_shadowsocks_xchacha_reaches_account_model_and_ivcheck_is_not_a_cipher() -> None:
+    inbounds = dict(INBOUNDS)
+    inbounds["SS_TCP"] = {
+        "protocol": "shadowsocks", "network": "tcp", "tls": "none",
+        "header_type": "", "port": 8388,
+    }
+    driver, backend = _driver(inbounds=inbounds)
+    account = UserAccount(
+        user_id=3, username="carol", account_id="3.carol",
+        protocol="shadowsocks",
+        settings={"password": "pw", "method": "xchacha20-ietf-poly1305"},
+    )
+    asyncio.run(driver.create_account(account))
+    assert backend.added[0][3]["method"] == "xchacha20-ietf-poly1305"
+
+    from xray_api.types.account import ShadowsocksAccount
+    model = ShadowsocksAccount(
+        email="3.carol", password="pw", method="xchacha20-ietf-poly1305",
+    )
+    assert model.cipher_type == "XCHACHA20_POLY1305"
+    assert model.message is not None
+
+    invalid = account.model_copy(update={"settings": {"password": "pw", "method": "ivCheck"}})
+    with pytest.raises(CoreError, match="not supported"):
+        driver._clean_settings(invalid)
+    with pytest.raises(CoreError, match="not supported"):
+        driver._studio_entry_to_native({
+            "tag": "ss-invalid", "protocol": "shadowsocks", "port": 8388,
+            "transport": "mkcp", "security": "none", "method": "ivCheck",
+        })
 
 
 def test_update_wipes_everywhere_then_readds() -> None:

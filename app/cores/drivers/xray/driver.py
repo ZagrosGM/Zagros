@@ -12,6 +12,7 @@ the legacy singletons (env-based), exactly as Zagros works today.
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import os
 import random
@@ -25,6 +26,19 @@ from app.cores.base import BaseCoreDriver
 from app.cores.exceptions import CoreError
 from app.cores.outbounds.stream_render import xray_stream_settings
 from app.cores.outbounds.model import Outbound, OutboundKind, TranslatedOutbound, UnsupportedOutbound
+from app.cores.shadowsocks import (
+    SS2022_AES_METHODS,
+    SS2022_PSK_BYTES,
+    XRAY_SS_ACCOUNT_METHODS,
+    ensure_ss2022_multi_user,
+    is_ss2022_method,
+    normalize_ss_outbound_method,
+    ss2022_inbound_credentials,
+    ss2022_key_size,
+    ss2022_user_client,
+    ss_outbound_methods,
+    validate_ss2022_server_key,
+)
 from app.cores.routing.model import (
     RouteContext,
     RoutingRule,
@@ -67,7 +81,7 @@ _PROTOCOL_SETTINGS_KEYS: dict[str, set[str]] = {
     "vmess": {"id"},
     "vless": {"id", "flow"},
     "trojan": {"password", "flow"},
-    "shadowsocks": {"password", "method"},
+    "shadowsocks": {"password", "method", "key", "ipsk"},
 }
 _PROTOCOLS = set(_PROTOCOL_SETTINGS_KEYS)
 
@@ -231,6 +245,15 @@ class XrayDriver(BaseCoreDriver):
     _STUDIO_PROTOCOLS = {
         "vless", "vmess", "trojan", "shadowsocks", "socks", "http", "dokodemo-door",
     }
+    # Classic AEAD uses password/cipher_type protobuf accounts.  The two AES
+    # SS-2022 methods use a separate key-only account message; 2022-ChaCha is
+    # not accepted in Xray's multi-user user list.  ivCheck is not a cipher.
+    _SS_CLASSIC_METHODS = frozenset({
+        "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
+        "xchacha20-ietf-poly1305",
+    })
+    _SS_ACCOUNT_METHODS = XRAY_SS_ACCOUNT_METHODS
+    _SS2022_PSK_BYTES = SS2022_PSK_BYTES
     # verified live against Xray 26.3.27 (`xray run -test` per cell):
     # REALITY is only constructible on RAW/XHTTP/gRPC transports, and only
     # makes protocol sense for VLESS/Trojan (the AES-auth protocols cannot do
@@ -243,7 +266,7 @@ class XrayDriver(BaseCoreDriver):
         "tag", "protocol", "listen", "port", "transport", "security",
         "path", "host", "headers", "service_name", "authority", "mode",
         "sni", "alpn", "certificate", "certificate_key", "fingerprint",
-        "public_key", "flow", "method",
+        "public_key", "flow", "method", "key", "ipsk",
         "address", "target_port", "auth", "username", "password",
         "mtu", "tti", "congestion",
         # transport depth, all real xray mappings:
@@ -302,6 +325,103 @@ class XrayDriver(BaseCoreDriver):
     _TRUSTED_XFF_TRANSPORTS = {"ws", "httpupgrade", "xhttp"}
     _TRANSPORT_LIKE_NETWORKS = {"tcp", "raw"}
 
+    def _ss_work_dir(self) -> str:
+        configured = str(self.settings.get("work_dir") or "").strip()
+        if configured:
+            return configured
+        # cert_dir and config_path have production defaults under the same
+        # core directory.  Tests and standalone nodes can relocate both; the
+        # iPSK therefore survives panel/container restarts without writing to
+        # the checkout when a caller supplies a relocated cert_dir.
+        cert_dir = str(self.settings.get("cert_dir") or "").strip()
+        if cert_dir:
+            return os.path.dirname(os.path.abspath(cert_dir))
+        config_path = str(self.settings.get("config_path") or "").strip()
+        if config_path:
+            return os.path.dirname(os.path.abspath(config_path))
+        return os.getcwd()
+
+    def _ss_server_psk(self, method: str) -> str:
+        """Load or create the persistent server iPSK for an SS-2022 method."""
+        size = ss2022_key_size(method)
+        if not size:
+            return ""
+        work_dir = self._ss_work_dir()
+        path = os.path.join(work_dir, f".ss-2022-psk-{size}")
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as fh:
+                stored = fh.read().strip()
+            try:
+                validate_ss2022_server_key(stored, method)
+            except ValueError as exc:
+                raise CoreError(f"persistent SS-2022 iPSK '{path}' is invalid: {exc}") from exc
+            os.chmod(path, 0o600)
+            return stored
+        os.makedirs(work_dir, exist_ok=True)
+        psk = base64.b64encode(secrets.token_bytes(size)).decode("ascii")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(psk + "\n")
+        return psk
+
+    def _materialize_ss2022_inbounds(
+        self, inbounds: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Add durable iPSKs and normalize native SS-2022 user rows.
+
+        This runs only at the apply boundary.  Translation/preview remains a
+        pure operation, while the native document and every later restart use
+        exactly the same server key.
+        """
+        import copy as _copy
+
+        result = _copy.deepcopy(inbounds)
+        for inbound in result:
+            if str(inbound.get("protocol") or "") != "shadowsocks":
+                continue
+            settings = inbound.setdefault("settings", {})
+            method = str(
+                settings.get("method") or inbound.get("method") or ""
+            ).strip().lower()
+            if not is_ss2022_method(method):
+                continue
+            supplied = (
+                settings.get("password") or settings.get("key")
+                or inbound.get("password") or inbound.get("key")
+            )
+            try:
+                server_key = (validate_ss2022_server_key(supplied, method)
+                              if supplied else self._ss_server_psk(method))
+            except ValueError as exc:
+                raise CoreError(f"SS-2022 inbound '{inbound.get('tag')}': {exc}") from exc
+            settings["method"] = method
+            settings["password"] = server_key
+            for list_key in ("clients", "users"):
+                rows = settings.get(list_key)
+                if not isinstance(rows, list):
+                    continue
+                normalized: list[dict[str, Any]] = []
+                for row in rows:
+                    if not isinstance(row, dict):
+                        raise CoreError(
+                            f"SS-2022 inbound '{inbound.get('tag')}' has an invalid user row"
+                        )
+                    row_method = str(row.get("method") or "").strip().lower()
+                    if row_method and row_method != method:
+                        raise CoreError(
+                            f"SS-2022 inbound '{inbound.get('tag')}' users must have empty "
+                            "method (or the same listener method)"
+                        )
+                    normalized.append(ss2022_user_client(row, method, server_key))
+                settings[list_key] = normalized
+            try:
+                ensure_ss2022_multi_user(inbound)
+            except ValueError as exc:
+                raise CoreError(
+                    f"SS-2022 inbound '{inbound.get('tag')}': {exc}"
+                ) from exc
+        return result
+
     async def apply_studio_document(self, document: dict[str, Any]) -> None:
         """Adopt the studio document as THE running xray configuration."""
         inbounds = (document or {}).get("inbounds")
@@ -310,7 +430,9 @@ class XrayDriver(BaseCoreDriver):
                 "the xray studio document must carry at least ONE inbound — "
                 "xray cannot boot an empty listener set (legacy validation)."
             )
-        translated = [self._studio_entry_to_native(dict(raw)) for raw in inbounds]
+        translated = self._materialize_ss2022_inbounds([
+            self._studio_entry_to_native(dict(raw)) for raw in inbounds
+        ])
         tags = [str(ib.get("tag") or "") for ib in translated]
         if any(not t for t in tags) or len(set(tags)) != len(tags):
             raise CoreError("every inbound needs a unique, non-empty tag.")
@@ -508,25 +630,45 @@ class XrayDriver(BaseCoreDriver):
         udp_relay = (True if raw.get("udp_relay") in (None, "")
                      else cls._studio_bool(raw["udp_relay"]))
         if proto == "shadowsocks":
-            method = str(raw.get("method") or "")
-            if method.startswith("2022-"):
-                # verified against the real binary: ss-2022 multi-user needs
-                # a server iPSK + per-user base64 PSK uPSKs and empty client
-                # methods ("shadowsocks 2022 (multi-user): users must have
-                # empty method"); legacy account passwords (token_urlsafe)
-                # are structurally NOT 2022 uPSKs, so restarting with real
-                # users would FATAL the live core. The sing-box core carries
-                # full, verified ss-2022 support (iPSK persisted, per-user
-                # PSKs normalized at ingest, ss:// iPSK:uPSK links).
+            from app.models.proxy import canonical_ss_method
+
+            method = canonical_ss_method(raw.get("method")) or "chacha20-ietf-poly1305"
+            settings: dict[str, Any] = {
+                "clients": [],
+                "network": "tcp,udp" if udp_relay else "tcp",
+                # The top-level method is needed to select Xray's SS-2022
+                # codec and to make the catalog/delivery path listener-aware.
+                # Classic per-user methods still live on each client row.
+                "method": method,
+            }
+            if is_ss2022_method(method):
+                if method not in SS2022_AES_METHODS:
+                    raise CoreError(
+                        f"Xray Shadowsocks-2022 multi-user method '{method}' "
+                        "supports AES methods only; 2022-ChaCha is not accepted "
+                        "in a multi-user users list"
+                    )
+                supplied_key = raw.get("password") or raw.get("key") or raw.get("ipsk")
+                if supplied_key:
+                    try:
+                        settings["password"] = validate_ss2022_server_key(
+                            supplied_key, method
+                        )
+                    except ValueError as exc:
+                        raise CoreError(str(exc)) from exc
+                # If omitted, apply_studio_document persists/generates the
+                # iPSK before the native document reaches Xray.  Keeping the
+                # translation pure here also makes preview side-effect free.
+                return settings
+            if method not in cls._SS_CLASSIC_METHODS:
                 raise CoreError(
-                    "shadowsocks 2022 ciphers need iPSK/uPSK key material the "
-                    "legacy xray account store cannot supply (verified against "
-                    "xray 26.3.27) — use the sing-box core for ss-2022; it is "
-                    "fully supported there. Classic ciphers work natively here."
+                    f"Xray Shadowsocks method '{method}' is not supported by "
+                    "the panel's multi-user account bridge; choose one of "
+                    f"{sorted(cls._SS_ACCOUNT_METHODS)}"
                 )
             # per-user method+password live on each client entry; the panel
             # attaches users at restart/include_db_users time
-            return {"clients": [], "network": "tcp,udp" if udp_relay else "tcp"}
+            return settings
         if proto == "socks":
             auth = str(raw.get("auth") or "noauth")
             settings = {"udp": udp_relay, "auth": auth}
@@ -1396,6 +1538,16 @@ class XrayDriver(BaseCoreDriver):
 
             cleaned["method"] = (canonical_ss_method(cleaned["method"])
                                  or "chacha20-ietf-poly1305")
+            if cleaned["method"].startswith("2022-") and cleaned["method"] not in SS2022_AES_METHODS:
+                raise CoreError(
+                    f"Xray Shadowsocks-2022 multi-user method '{cleaned['method']}' "
+                    "supports AES methods only"
+                )
+            if cleaned["method"] not in self._SS_ACCOUNT_METHODS:
+                raise CoreError(
+                    f"Xray Shadowsocks method '{cleaned['method']}' is not supported "
+                    "by the panel account bridge"
+                )
         if account.protocol in ("vless", "trojan"):
             cleaned.setdefault("flow", FLOW_NONE)
         return cleaned
@@ -1539,6 +1691,54 @@ class XrayDriver(BaseCoreDriver):
     # ------------------------------------------------------------------ #
     # user management
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _ss_listener_method(inbound: Mapping[str, Any]) -> str:
+        nested = inbound.get("settings")
+        nested_method = nested.get("method") if isinstance(nested, dict) else None
+        return str(inbound.get("method") or nested_method or "").strip().lower()
+
+    def _settings_for_inbound(
+        self, settings: dict[str, Any], inbound: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Normalize one account for the cipher of its selected listener."""
+        if "method" not in settings and "password" not in settings:
+            return settings
+        listener_method = self._ss_listener_method(inbound)
+        account_method = str(settings.get("method") or "").strip().lower()
+        method = listener_method or account_method
+        if not is_ss2022_method(method):
+            if is_ss2022_method(account_method) and listener_method:
+                # A 2022-defaulted account may also be granted a classic
+                # listener; use the listener's classic cipher and original
+                # password instead of emitting an invalid classic user row.
+                result = dict(settings)
+                result["method"] = listener_method
+                result.pop("key", None)
+                result.pop("ipsk", None)
+                return result
+            return settings
+        nested = inbound.get("settings")
+        server_key = (
+            inbound.get("password") or inbound.get("key") or inbound.get("ipsk")
+            or (nested.get("password") if isinstance(nested, dict) else None)
+            or (nested.get("key") if isinstance(nested, dict) else None)
+        )
+        if not server_key:
+            raise CoreError(
+                f"SS-2022 inbound '{inbound.get('tag')}' has no server iPSK"
+            )
+        try:
+            normalized = ss2022_user_client(
+                {"password": settings.get("password") or settings.get("key")},
+                method, server_key,
+            )
+        except ValueError as exc:
+            raise CoreError(str(exc)) from exc
+        result = {k: v for k, v in settings.items() if k not in ("key", "ipsk")}
+        result["method"] = ""  # Xray multi-user users must have empty method
+        result["password"] = normalized["password"]
+        return result
+
     async def create_account(self, account: UserAccount) -> None:
         protocol = self._ensure_supported(account.protocol)
         self._provision_credentials(account)
@@ -1553,7 +1753,8 @@ class XrayDriver(BaseCoreDriver):
                 f"for account '{account.account_id}'."
             )
         for tag, info in targets.items():
-            per_inbound = self._apply_flow_policy(settings, info)
+            per_inbound = self._settings_for_inbound(settings, info)
+            per_inbound = self._apply_flow_policy(per_inbound, info)
             await asyncio.to_thread(
                 self._backend.add_user, tag, protocol, account.account_id, per_inbound
             )
@@ -1827,9 +2028,15 @@ class XrayDriver(BaseCoreDriver):
             # NOTE: trojan flow is a REMOVED feature in xray 26.x — never
             # emitted (the binary refuses `Flow for Trojan`).
         else:  # shadowsocks
-            outbound["method"] = settings.get("method")
-            outbound["password"] = settings["password"]
-            # sing-box Shadowsocks outbounds are the cipher transport itself;
+            try:
+                method, password = ss2022_inbound_credentials(inbound, settings)
+            except ValueError as exc:
+                raise CoreError(f"Xray inbound '{tag}': {exc}") from exc
+            if not method or password == "":
+                raise CoreError(f"Xray inbound '{tag}' lacks Shadowsocks credentials")
+            outbound["method"] = method
+            outbound["password"] = password
+            # Shadowsocks outbounds are the cipher transport itself;
             # unlike VLESS/VMess/Trojan they have no tls or transport fields.
             # Emitting `tls: {enabled:false}` made the sealed Client API config
             # fail `sing-box check` even though the legacy ss:// link worked.
@@ -2227,9 +2434,22 @@ class XrayDriver(BaseCoreDriver):
                 native["streamSettings"] = stream
             return native, None
         if kind is OutboundKind.SHADOWSOCKS:
+            if gap := need("server", "server_port", "password"):
+                return None, gap
+            # Xray 26.x removed the nested servers array for Shadowsocks.
+            # The current wire shape is flat settings.address/settings.port;
+            # emitting servers makes every cipher fail before it can connect.
+            method = normalize_ss_outbound_method(
+                "xray", s.get("method") or "chacha20-ietf-poly1305")
+            if method not in ss_outbound_methods("xray"):
+                return None, UnsupportedOutbound(
+                    name=name,
+                    reason=(f"Xray does not support Shadowsocks outbound method "
+                            f"'{method}'; supported: {sorted(ss_outbound_methods('xray'))}"),
+                )
             return {"protocol": "shadowsocks", "tag": name,
-                    "settings": {"servers": [{"address": s["server"], "port": int(s["server_port"]),
-                                              "method": s.get("method", "chacha20-ietf-poly1305"), "password": s["password"]}]}}, None
+                    "settings": {"address": s["server"], "port": int(s["server_port"]),
+                                 "method": method, "password": s["password"]}}, None
         if kind is OutboundKind.WIREGUARD:
             allowed = s.get("allowed_ips", ["0.0.0.0/0", "::/0"])
             if isinstance(allowed, str):

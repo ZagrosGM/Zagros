@@ -370,6 +370,8 @@ export interface OutboundField {
   description?: string;
   default?: unknown;
   enum?: string[];
+  /** Optional per-execution-core enum, used for engine-specific cipher choices. */
+  "x-core-options"?: Record<string, string[]>;
   minimum?: number;
   maximum?: number;
   "x-group"?: "basic" | "auth" | "transport" | "security";

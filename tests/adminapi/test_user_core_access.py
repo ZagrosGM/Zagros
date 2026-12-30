@@ -384,6 +384,32 @@ def test_template_core_access_roundtrip():
     assert found and found[0]["core_access"]["wireguard"] == ["wg0"]
 
 
+def test_template_get_by_id_counts_bound_users():
+    token = _sudo_token()
+    name = f"tplget-{uuid.uuid4().hex[:8]}"
+    r = _client.post("/api/user_template", headers=_auth(token), json={
+        "name": name, "data_limit": 1073741824, "expire_duration": 86400,
+    })
+    assert r.status_code == 200, r.text
+    tpl_id = r.json()["id"]
+
+    r = _client.get(f"/api/user_template/{tpl_id}", headers=_auth(token))
+    assert r.status_code == 200, r.text
+    assert r.json()["id"] == tpl_id
+    assert r.json()["users_count"] == 0
+
+    # The endpoint must use the injected session for the actual count, not
+    # merely return the response model's default zero.
+    with GetDB() as db:
+        from app.db.models import User as LegacyUser
+        db.add(LegacyUser(username=f"{name}-bound", template_id=tpl_id))
+        db.commit()
+
+    r = _client.get(f"/api/user_template/{tpl_id}", headers=_auth(token))
+    assert r.status_code == 200, r.text
+    assert r.json()["users_count"] == 1
+
+
 # --------------------------------------------------------------------- #
 # multi-core subscription: token by-username + UA-aware link merge
 # --------------------------------------------------------------------- #

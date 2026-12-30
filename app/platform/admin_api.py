@@ -2196,17 +2196,75 @@ async def nodes_list(runtime=Depends(get_runtime)):
 # whole blob) and rotation goes through the driver's KEY_ROTATION contract.
 # --------------------------------------------------------------------- #
 _VIEW_KEYS = ("uuid", "id", "password", "secret", "ad_tag", "username",
-             "private_key", "public_key")
+             "private_key", "public_key", "method", "key")
 
 
-def _core_account_view(entry: dict) -> dict:
+def _core_account_view(entry: dict, runtime=None) -> dict:
     settings = entry.get("settings") or {}
+    credentials = {k: settings[k] for k in _VIEW_KEYS if settings.get(k)}
+    from app.cores.drivers.mtproto.mtg_backend import is_web_protocol
+
+    if is_web_protocol(entry.get("protocol") or settings.get("protocol") or settings.get("type")):
+        # The platform stores the bare 16-byte key.  Never present that as a
+        # WEB client secret: Telegram's form and deep link require the dd
+        # spelling, plus the hostname (WEB has no TCP port).  Drop the raw
+        # value before conversion too, so an invalid legacy row cannot leak
+        # the bare key through the generic credential fallback.
+        credentials.pop("secret", None)
+        credentials.pop("dd", None)
+        credentials.pop("tg_url", None)
+        credentials.pop("ad_tag", None)
+        from urllib.parse import urlencode
+
+        from app.cores.drivers.mtproto.mtg_backend import dd_secret, raw_secret_key
+
+        try:
+            dd = dd_secret(raw_secret_key(settings.get("secret")))
+            credentials["secret"] = dd
+            credentials["dd"] = dd
+            host = ""
+            if runtime is not None:
+                driver = runtime.core_manager.get(entry.get("core_id"))
+                tags = set((settings.get("inbound_tags") or []))
+                candidates = [
+                    ib for ib in (getattr(driver, "settings", {}).get("inbounds") or [])
+                    if is_web_protocol(ib.get("protocol"))
+                    and (not tags or str(ib.get("tag")) in tags)
+                ]
+                if candidates:
+                    host = str(candidates[0].get("host") or "")
+                host = host or str(getattr(driver, "settings", {}).get("advertise_host") or "")
+            if host:
+                credentials["hostname"] = host
+                credentials["tg_url"] = "tg://webproxy?" + urlencode(
+                    {"secret": dd, "server": host})
+        except Exception:
+            # The generic credential row remains available even if an old or
+            # hand-edited row has an invalid key; the driver will reject it on
+            # the next account apply instead of leaking a malformed link.
+            pass
+    elif (entry.get("core_id") == "mtproto"
+          and (entry.get("protocol") or settings.get("protocol")
+               or settings.get("type")) == "mtproto" and runtime is not None):
+        # Legacy MTProto has the same user-facing deep-link requirement as
+        # WEB, but its secret spelling depends on the daemon's enabled modes.
+        # Reuse the driver builder rather than duplicating dd/ee semantics here.
+        try:
+            driver = runtime.core_manager.get("mtproto")
+            links = driver.legacy_telegram_links_for_settings(settings)
+            if links:
+                credentials["tg_url"] = links[0]["url"]
+                credentials["tg_links"] = links
+        except Exception:
+            # An old/incomplete row still gets its ordinary credential fields;
+            # never turn a view request into a credential rotation or a log dump.
+            pass
     return {
         "core_id": entry.get("core_id"),
         "account_id": entry.get("account_id"),
         "protocol": entry.get("protocol"),
         "enabled": entry.get("enabled"),
-        "credentials": {k: settings[k] for k in _VIEW_KEYS if settings.get(k)},
+        "credentials": credentials,
     }
 
 
@@ -2221,7 +2279,7 @@ def _platform_user_or_404(runtime, username: str):
 async def user_core_credentials(username: str, runtime=Depends(get_runtime)):
     user = _platform_user_or_404(runtime, username)
     entries = await asyncio.to_thread(runtime.users.accounts_of, user.id)
-    return {"accounts": [_core_account_view(e) for e in entries]}
+    return {"accounts": [_core_account_view(e, runtime) for e in entries]}
 
 
 class CoreCredentialRotateBody(BaseModel):
@@ -2263,7 +2321,7 @@ async def user_core_credential_rotate(username: str, body: CoreCredentialRotateB
         protocol=entry["protocol"], enabled=bool(entry["enabled"]),
         settings=dict(rotated.settings))
     return {"ok": True, "credentials": _core_account_view(
-        {**entry, "settings": dict(rotated.settings)})["credentials"]}
+        {**entry, "settings": dict(rotated.settings)}, runtime)["credentials"]}
 
 
 class CoreAdTagBody(BaseModel):
@@ -2292,6 +2350,10 @@ async def user_core_credential_adtag(username: str, body: CoreAdTagBody,
     if entry is None:
         raise HTTPException(404, "core account not found for this user")
     settings = dict(entry["settings"])
+    from app.cores.drivers.mtproto.mtg_backend import is_web_protocol
+
+    if is_web_protocol(entry.get("protocol") or settings.get("protocol") or settings.get("type")):
+        raise HTTPException(422, "ad tags are only supported for legacy MTProto accounts")
     if tag:
         settings["ad_tag"] = tag
     else:
@@ -4113,6 +4175,7 @@ async def users_transfer(
 @zagros_admin_router.post("/users/delete-by-status")
 async def users_delete_by_status(
     body: DeleteByStatusBody,
+    request: Request,
     runtime=Depends(get_runtime),
 ):
     from app.db import GetDB, crud
@@ -4123,9 +4186,13 @@ async def users_delete_by_status(
     valid_statuses = [s.value for s in UserStatus]
     if status_val not in valid_statuses:
         raise HTTPException(400, f"Invalid status '{status_val}'. Valid statuses: {valid_statuses}")
+    # SQLAlchemy's Enum column must receive the enum member, not its string
+    # value.  Some dialects (notably SQLite) otherwise compare the string to
+    # the enum's database name and silently return no rows.
+    status = UserStatus(status_val)
 
     with GetDB() as db:
-        users = crud.get_users(db, status=status_val)
+        users = crud.get_users(db, status=status)
         matching_count = len(users)
 
         if not body.confirm:
@@ -4138,27 +4205,37 @@ async def users_delete_by_status(
 
         deleted_count = 0
         deleted_usernames = []
+        errors: list[dict[str, str]] = []
         from app.routers.user import _bridge_remove
         for dbuser in users:
+            username = dbuser.username
             try:
-                _bridge_remove(None, dbuser.username)
+                # The legacy bridge is synchronous and uses asyncio.run().
+                # Run it in a worker thread: passing None here used to raise
+                # before its cleanup guard, so every row was skipped and the
+                # endpoint reported a successful deletion of zero users.
+                await asyncio.to_thread(_bridge_remove, request, username)
                 crud.remove_user(db, dbuser)
                 try:
                     xray.operations.remove_user(dbuser=dbuser)
                 except Exception:
                     pass
                 deleted_count += 1
-                deleted_usernames.append(dbuser.username)
+                deleted_usernames.append(username)
             except Exception as exc:
-                logger.error("Failed to delete user %s by status: %s", dbuser.username, exc)
+                db.rollback()
+                errors.append({"username": username, "error": str(exc)[:300]})
+                logger.error("Failed to delete user %s by status: %s", username, exc)
 
         spawn_background(fanout_accounts(runtime, force=True),
                          label="node account fan-out")
         return {
-            "ok": True,
+            "ok": not errors,
             "status": status_val,
+            "matching_count": matching_count,
             "deleted_count": deleted_count,
             "usernames": deleted_usernames,
+            "errors": errors,
         }
 
 

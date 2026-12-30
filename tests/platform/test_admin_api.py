@@ -337,6 +337,75 @@ class TestCores:
 
 
 # --------------------------------------------------------------------- #
+# legacy user bulk cleanup
+# --------------------------------------------------------------------- #
+
+def test_delete_by_status_filters_and_deletes_real_sqlite_rows(stack, monkeypatch):
+    """The status is an Enum column, and cleanup must reach the real bridge.
+
+    This uses only the fixture's temporary SQLite databases.  The bridge and
+    node fan-out are replaced with recorders so no core process is started.
+    """
+    from app.db import SessionLocal
+    from app.db.models import User
+    from app.models.user import UserStatus
+    from app.platform import admin_api
+    from app.routers import user as user_router
+
+    suffix = "delete-status-regression"
+    disabled = [f"{suffix}-disabled-{i}" for i in range(2)]
+    active = f"{suffix}-active"
+    with SessionLocal() as db:
+        db.add_all([
+            User(username=disabled[0], status=UserStatus.disabled),
+            User(username=disabled[1], status=UserStatus.disabled),
+            User(username=active, status=UserStatus.active),
+        ])
+        db.commit()
+        expected = [u.username for u in db.query(User).filter(
+            User.status == UserStatus.disabled,
+        ).all()]
+
+    bridge_calls = []
+    monkeypatch.setattr(
+        user_router, "_bridge_remove",
+        lambda request, username: bridge_calls.append((request is not None, username)),
+    )
+    from app import xray
+    monkeypatch.setattr(xray.operations, "remove_user", lambda dbuser: None,)
+
+    async def no_fanout(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(admin_api, "fanout_accounts", no_fanout)
+    client = stack["client"]
+    preview = client.post(
+        "/api/zagros/users/delete-by-status",
+        json={"status": "disabled", "confirm": False},
+    )
+    assert preview.status_code == 200, preview.text
+    assert set(expected) == set(preview.json()["usernames"])
+    assert preview.json()["matching_count"] == len(expected)
+
+    result = client.post(
+        "/api/zagros/users/delete-by-status",
+        json={"status": "disabled", "confirm": True},
+    )
+    assert result.status_code == 200, result.text
+    payload = result.json()
+    assert set(expected) == set(payload["usernames"])
+    assert payload["deleted_count"] == len(expected)
+    assert set(bridge_calls) == {(True, name) for name in expected}
+
+    with SessionLocal() as db:
+        assert db.query(User).filter(User.status == UserStatus.disabled).count() == 0
+        assert db.query(User).filter(User.username.in_(disabled)).count() == 0
+        assert db.query(User).filter(User.username == active).count() == 1
+        db.delete(db.query(User).filter(User.username == active).one())
+        db.commit()
+
+
+# --------------------------------------------------------------------- #
 # routing rules (persistence + preview coverage + deploy)
 # --------------------------------------------------------------------- #
 

@@ -83,7 +83,7 @@ def _carries_http_request(s: Mapping[str, Any]) -> bool:
 # URI-level client hints (v2rayN/sing-box share-link conventions)
 _XMUX_CAPABLE = {"vless", "trojan"}
 _FRAGMENT_CAPABLE = {"vless", "trojan"}
-_FIELDS_HOST_KEYS = {"host", "server", "address", "endpoint", "remote"}
+_FIELDS_HOST_KEYS = {"host", "hostname", "server", "address", "endpoint", "remote"}
 _FIELDS_PORT_KEYS = {"port", "server_port"}
 
 
@@ -484,6 +484,13 @@ class HostSettingsEngine:
             # subscription that was in fact correct.
             return self._expand_dial_link(artifact, entries, variables,
                                           inapplicable, scheme=scheme)
+        if scheme == "tg":
+            # Telegram MTProto/WEB deep links are not outbound share URLs and
+            # deliberately have no authority-form host:port.  They carry the
+            # endpoint in the query string instead, so the generic proxy
+            # parser must not reject an otherwise valid subscription link.
+            return self._expand_telegram_link(
+                artifact, entries, variables, inapplicable)
         try:
             parsed = _parse(artifact.content)
         except Exception as exc:  # noqa: BLE001 — honest: not expandable, keep as-is
@@ -629,6 +636,113 @@ class HostSettingsEngine:
                 inapplicable.append(
                     f"entry '{remark}': re-emitting the link failed ({exc})")
                 continue
+            out.append(DeliveryArtifact(kind=ArtifactKind.LINK, label=remark,
+                                        content=link, qr=artifact.qr))
+        return out
+
+    # ------------------------------------------------------------------ #
+    # Telegram MTProxy / WEB deep links — query-string endpoint rewrite
+    # ------------------------------------------------------------------ #
+    def _expand_telegram_link(
+        self,
+        artifact: DeliveryArtifact,
+        entries: list[HostEntry],
+        variables: Mapping[str, Any],
+        inapplicable: list[str],
+    ) -> list[DeliveryArtifact]:
+        """Expand ``tg://proxy`` and ``tg://webproxy`` without losing secrets.
+
+        These are Telegram client deep links, not ordinary proxy outbound
+        URLs.  ``tg://proxy`` keeps ``server``/``port``/``secret`` in its
+        query; ``tg://webproxy`` keeps ``server``/``secret`` and has no TCP
+        port.  Only those endpoint fields are overrideable.  In particular,
+        never invent a WEB ``port`` parameter or try to rewrite the dd/ee
+        secret: both would produce a link Telegram cannot use.
+        """
+        from urllib.parse import parse_qsl, urlencode, urlsplit
+
+        try:
+            parts = urlsplit(artifact.content)
+        except ValueError:
+            inapplicable.append(
+                f"link '{artifact.label}' is not a valid Telegram deep link; "
+                "original kept")
+            return [artifact]
+        kind = parts.netloc.lower()
+        if parts.scheme.lower() != "tg" or kind not in ("proxy", "webproxy"):
+            inapplicable.append(
+                f"link '{artifact.label}' is not a supported Telegram proxy "
+                "deep link; original kept")
+            return [artifact]
+
+        pairs = parse_qsl(parts.query, keep_blank_values=True)
+        query = dict(pairs)
+        server = query.get("server", "")
+        secret = query.get("secret", "")
+        if not server or not secret:
+            inapplicable.append(
+                f"link '{artifact.label}' is missing the Telegram server or "
+                "secret; original kept")
+            return [artifact]
+        if kind == "proxy":
+            try:
+                original_port = int(query.get("port", ""))
+            except (TypeError, ValueError):
+                original_port = 0
+            if not 1 <= original_port <= 65535:
+                inapplicable.append(
+                    f"link '{artifact.label}' has no valid MTProto port; "
+                    "original kept")
+                return [artifact]
+
+        out: list[DeliveryArtifact] = []
+        for entry in entries:
+            local = defaultdict(lambda: "<missing>", variables)
+            local["SERVER_IP"] = server
+            local["PROTOCOL"] = "webproxy" if kind == "webproxy" else "mtproto"
+            local["TRANSPORT"] = "https" if kind == "webproxy" else "tcp"
+            name = entry.remark or entry.address or "host"
+            host = render_host_value(entry.address, local) if entry.address else server
+            if not host:
+                inapplicable.append(
+                    f"entry '{name}': the Telegram link needs a server; "
+                    "original kept")
+                continue
+
+            new_pairs: list[tuple[str, str]] = []
+            for key, value in pairs:
+                if key == "server":
+                    value = host
+                elif key == "port" and kind == "proxy" and entry.port is not None:
+                    value = str(entry.port)
+                new_pairs.append((key, value))
+
+            if entry.port is not None and kind == "webproxy":
+                inapplicable.append(
+                    f"entry '{name}': a port has no meaning on a Telegram WEB "
+                    "deep link")
+            for attr, label in (
+                ("security", "security"), ("sni", "SNI"), ("alpn", "ALPN"),
+                ("fingerprint", "fingerprint"), ("host", "an HTTP host header"),
+                ("path", "a path"), ("allowinsecure", "allowInsecure"),
+                ("use_sni_as_host", "use SNI as host"),
+                ("fragment_setting", "fragment"), ("noise_setting", "noise"),
+                ("mux_enable", "mux"), ("random_user_agent", "random user-agent"),
+            ):
+                value = getattr(entry, attr, None)
+                if attr == "security" and value in _KEEP_SECURITY:
+                    continue
+                if value:
+                    inapplicable.append(
+                        f"entry '{name}': {label} has no meaning on a Telegram "
+                        f"{kind} deep link")
+
+            remark = render_host_remark(entry.remark or DEFAULT_REMARK, local) \
+                or artifact.label
+            # safe=':' matches the MTProto daemon's own deep-link encoder and
+            # keeps IPv6 server values readable; all other values are encoded.
+            link = f"tg://{kind}?{urlencode(new_pairs, safe=':')}"
+            link += f"#{quote(remark, safe='')}"
             out.append(DeliveryArtifact(kind=ArtifactKind.LINK, label=remark,
                                         content=link, qr=artifact.qr))
         return out

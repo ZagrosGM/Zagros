@@ -458,14 +458,21 @@ async def cmd_sync(args) -> dict:
                     continue
                 from app.cores.types import UserAccount
 
-                accounts.append(UserAccount(
+                account = UserAccount(
                     user_id=user.id,
                     username=user.username,
                     account_id=row["account_id"],
                     protocol=row["protocol"],
                     enabled=row["enabled"] and user.status == "active",
                     settings=row["settings"],
-                ))
+                )
+                from app.cores.drivers.mtproto.mtg_backend import is_web_protocol
+
+                if is_web_protocol(account.protocol) or is_web_protocol(
+                        account.settings.get("protocol") or account.settings.get("type")):
+                    from app.platform.provisioning import _apply_mtproto_web_policy
+                    _apply_mtproto_web_policy(user, account)
+                accounts.append(account)
         try:
             await asyncio.wait_for(driver.sync_accounts(accounts), timeout=120)
             summary[core_id] = {"synced": len(accounts)}

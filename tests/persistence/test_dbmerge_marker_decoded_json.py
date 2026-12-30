@@ -93,3 +93,19 @@ def test_legacy_engine_switch_rejects_a_decoded_v1_marker(monkeypatch):
 
     monkeypatch.setattr(base, "create_engine", lambda *_a, **_k: _Engine())
     assert base._marker_present("postgresql+psycopg://u:p@db/zagros") is False
+
+
+def test_dbmerge_merged_honours_a_decoded_v2_marker(monkeypatch):
+    """The second marker reader must use the same normalized value."""
+    conn = _Conn({"v": dbmerge.MARKER_VERSION})
+
+    class _Engine:
+        @contextmanager
+        def connect(self):
+            yield conn
+
+        def dispose(self):
+            pass
+
+    monkeypatch.setattr(dbmerge, "create_engine", lambda *_a, **_k: _Engine())
+    assert dbmerge.merged("postgresql+psycopg://u:p@db/zagros") is True

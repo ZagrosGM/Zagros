@@ -9,6 +9,12 @@ from typing import Union
 import commentjson
 from sqlalchemy import cast, func, String
 
+from app.cores.shadowsocks import (
+    ensure_ss2022_multi_user,
+    is_ss2022_method,
+    ss2022_user_client,
+    validate_ss2022_server_key,
+)
 from app.db import GetDB
 from app.db import models as db_models
 from app.models.proxy import ProxyTypes
@@ -161,8 +167,31 @@ class XRayConfig(dict):
 
             if not inbound.get('settings'):
                 inbound['settings'] = {}
-            if not inbound['settings'].get('clients'):
-                inbound['settings']['clients'] = []
+            native_settings = inbound['settings']
+            ss2022_multi_user = False
+            native_single_user_ss2022 = False
+            listener_method = ""
+            if inbound['protocol'] == 'shadowsocks':
+                listener_method = str(
+                    native_settings.get('method') or inbound.get('method') or ''
+                ).strip().lower()
+                if is_ss2022_method(listener_method):
+                    if 'clients' in native_settings or 'users' in native_settings:
+                        # An explicit list is the panel/native multi-user form.
+                        # Empty lists need an internal account to keep Xray's
+                        # gRPC UserManager available; a native listener with no
+                        # list stays single-user and is not modified here.
+                        ss2022_multi_user = True
+                        ensure_ss2022_multi_user(inbound)
+                    else:
+                        native_single_user_ss2022 = True
+            # Do not manufacture an empty SS-2022 clients key for the
+            # native single-user form.  Besides being unnecessary, doing so
+            # would make a later XRayConfig parse mistake it for an explicit
+            # multi-user list and add a bootstrap account.
+            if (not native_single_user_ss2022
+                    and not native_settings.get('clients')):
+                native_settings['clients'] = []
 
             settings = {
                 "tag": inbound["tag"],
@@ -377,6 +406,26 @@ class XRayConfig(dict):
                     or settings['decryption'] not in ('', 'none')
                 )
 
+            if inbound['protocol'] == 'shadowsocks':
+                # Keep the listener cipher and, for SS-2022, its server iPSK
+                # in the catalog.  Delivery and legacy subscriptions need the
+                # same values as the native document; looking only at the
+                # per-user row would silently emit a classic password.
+                native_settings = inbound.get('settings') or {}
+                method = str(native_settings.get('method') or '').strip().lower()
+                if not method and native_settings.get('clients'):
+                    method = str(native_settings['clients'][0].get('method') or '').strip().lower()
+                if method:
+                    settings['method'] = method
+                if is_ss2022_method(method):
+                    server_key = (native_settings.get('password')
+                                  or native_settings.get('key')
+                                  or native_settings.get('ipsk'))
+                    if server_key:
+                        settings['password'] = server_key
+                    settings['ss2022_multi_user'] = ss2022_multi_user
+                settings['ss_network'] = native_settings.get('network', 'tcp,udp')
+
             self.inbounds.append(settings)
             self.inbounds_by_tag[inbound['tag']] = settings
 
@@ -463,8 +512,27 @@ class XRayConfig(dict):
                     continue
 
                 for inbound in inbounds:
-                    clients = config.get_inbound(inbound['tag'])['settings']['clients']
+                    native_inbound = config.get_inbound(inbound['tag'])
+                    native_settings = native_inbound.setdefault('settings', {})
+                    listener_method = str(
+                        native_settings.get('method') or inbound.get('method') or ''
+                    ).strip().lower()
+                    server_key = (
+                        native_settings.get('password')
+                        or native_settings.get('key')
+                        or inbound.get('password')
+                    )
 
+                    if (proxy_type == 'shadowsocks'
+                            and is_ss2022_method(listener_method)
+                            and not inbound.get('ss2022_multi_user', False)):
+                        # A native single-user SS-2022 listener has one iPSK,
+                        # not a panel-managed set of per-user uPSKs.  Do not
+                        # turn it into a multi-user handler during DB merge,
+                        # and do not even add an empty clients list here.
+                        continue
+
+                    clients = native_settings.setdefault('clients', [])
                     for row in rows:
                         user_id, username, settings, excluded_inbound_tags = row
 
@@ -475,6 +543,27 @@ class XRayConfig(dict):
                             "email": f"{user_id}.{username}",
                             **settings
                         }
+                        if proxy_type == 'shadowsocks':
+                            if is_ss2022_method(listener_method):
+                                if not server_key:
+                                    raise ValueError(
+                                        f"SS-2022 inbound '{inbound['tag']}' has no server iPSK"
+                                    )
+                                validate_ss2022_server_key(server_key, listener_method)
+                                client = ss2022_user_client(
+                                    client, listener_method, server_key
+                                )
+                            elif (is_ss2022_method(client.get('method'))
+                                  and listener_method):
+                                # The same stored account can be granted a
+                                # classic and a 2022 listener.  A classic
+                                # listener must receive its classic method,
+                                # not the account's 2022 default.
+                                client['method'] = listener_method
+                            elif is_ss2022_method(client.get('method')):
+                                raise ValueError(
+                                    f"SS-2022 user '{client.get('email')}' needs an SS-2022 listener"
+                                )
 
                         # XTLS Vision requires raw TCP/mKCP + TLS/REALITY, OR
                         # the VLESS-native encryption layer (vlessenc) on any

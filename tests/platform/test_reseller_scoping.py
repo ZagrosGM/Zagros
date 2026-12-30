@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 import pytest  # noqa: E402
+from fastapi import HTTPException  # noqa: E402
 
 from app.adminapi.dashboard import (  # noqa: E402
     Alert, AlertSeverity, CoreHealthView, DashboardSnapshot, LiveUsageGauge,
@@ -77,7 +78,7 @@ def _runtime(tmp_path):
 
 def test_reseller_snapshot_is_scoped_to_own_data(tmp_path, monkeypatch):
     runtime = _runtime(tmp_path)
-    _current_admin.set(SimpleNamespace(is_sudo=False, id=7))
+    _current_admin.set(SimpleNamespace(is_sudo=False, username="reseller-1"))
     try:
         out = asyncio.run(dashboard_snapshot(runtime=runtime))
     finally:
@@ -86,6 +87,8 @@ def test_reseller_snapshot_is_scoped_to_own_data(tmp_path, monkeypatch):
     assert out.usage_total_bytes == 80, "own users' usage only"
     assert out.cores == [] and out.nodes == [], "infrastructure never leaves"
     assert out.usage_by_core == []
+    assert out.devices_active == 0 and out.sessions_active == 0, \
+        "panel-wide gauges must not leak to a reseller"
     assert not out.routing_status.deployed_at_available
     assert [a.target for a in out.alerts] == ["mine-alice"], \
         "other admins' usernames must not leak through alerts"
@@ -118,20 +121,74 @@ def test_reseller_snapshot_with_real_admin_model_does_not_crash(tmp_path,
     assert out.nodes == [] and out.cores == []
 
 
-def test_reseller_snapshot_uses_legacy_owner_link(tmp_path, monkeypatch):
-    """Platform ``users.admin_id`` is NULL until a mirror row exists; the
-    legacy owner link (what every user API writes) must still scope."""
+def test_reseller_snapshot_uses_real_legacy_owner_link(tmp_path, monkeypatch):
+    """Exercise the real legacy query, not a mocked owner set.
+
+    The platform row deliberately has no admin mirror and a NULL admin_id;
+    only the legacy owner link can scope this user.  Another admin's user and
+    alert must remain invisible.
+    """
+    from contextlib import contextmanager
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    import app.db as legacy_db_module
+    from app.db import models as legacy_models
+    from app.persistence.models import UserModel, UserUsageModel
     from app.platform import routers
-    monkeypatch.setattr(routers, "_legacy_owned_usernames",
-                        lambda u: {"other-bob"} if u == "reseller-new" else set())
+
+    legacy_engine = create_engine(f"sqlite:///{tmp_path}/legacy.db")
+    legacy_models.Base.metadata.create_all(legacy_engine)
+    with Session(legacy_engine) as db:
+        owner = legacy_models.Admin(
+            username="reseller-new", hashed_password="x", is_sudo=False)
+        other = legacy_models.Admin(
+            username="reseller-other", hashed_password="x", is_sudo=False)
+        db.add_all([owner, other])
+        db.flush()
+        db.add_all([
+            legacy_models.User(username="own-legacy", admin_id=owner.id),
+            legacy_models.User(username="other-legacy", admin_id=other.id),
+        ])
+        db.commit()
+
+    @contextmanager
+    def _get_legacy_db():
+        with Session(legacy_engine) as db:
+            yield db
+
+    monkeypatch.setattr(legacy_db_module, "GetDB", _get_legacy_db)
+
     runtime = _runtime(tmp_path)
-    _current_admin.set(_real_admin("reseller-new"))  # no platform mirror row
+    with runtime.session_factory() as s:
+        s.add(UserModel(
+            id=3, username="own-legacy", status="active", admin_id=None,
+            online_at=datetime.now(timezone.utc)))
+        s.add(UserUsageModel(user_id=3, uplink_bytes=7, downlink_bytes=11))
+        s.commit()
+
+    async def _snapshot_with_legacy_alerts():
+        return _full_snapshot().model_copy(update={"alerts": [
+            Alert(severity=AlertSeverity.WARNING, code="quota",
+                  target="own-legacy", message="own"),
+            Alert(severity=AlertSeverity.WARNING, code="quota",
+                  target="other-bob", message="other admin"),
+        ]})
+
+    runtime.dashboard.snapshot = _snapshot_with_legacy_alerts
+    _current_admin.set(_real_admin("reseller-new"))
     try:
         out = asyncio.run(dashboard_snapshot(runtime=runtime))
     finally:
         _current_admin.set(None)
-    assert out.users_total == 1
-    assert [a.target for a in out.alerts] == ["other-bob"]
+
+    assert (out.users_total, out.users_active, out.users_online) == (1, 1, 1)
+    assert out.usage_total_bytes == 18
+    assert [a.target for a in out.alerts] == ["own-legacy"]
+    assert out.devices_active == 0 and out.sessions_active == 0
+    assert "other-bob" not in out.model_dump_json()
+    assert routers._legacy_owned_usernames("reseller-new") == {"own-legacy"}
 
 
 def test_reseller_snapshot_owning_nothing_is_empty_not_500(tmp_path, monkeypatch):
@@ -145,6 +202,14 @@ def test_reseller_snapshot_owning_nothing_is_empty_not_500(tmp_path, monkeypatch
         _current_admin.set(None)
     assert (out.users_total, out.usage_total_bytes) == (0, 0)
     assert out.alerts == []
+
+
+def test_snapshot_without_admin_is_unauthorized(tmp_path):
+    runtime = _runtime(tmp_path)
+    _current_admin.set(None)
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(dashboard_snapshot(runtime=runtime))
+    assert exc_info.value.status_code == 401
 
 
 def test_sudo_snapshot_is_untouched(tmp_path):

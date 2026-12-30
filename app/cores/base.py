@@ -336,7 +336,12 @@ class BaseCoreDriver(abc.ABC):
         """
         from app.cores.delivery import profile_from_client_config
 
-        config = await self.build_client_config(account)
+        # The context is part of delivery, not just presentation: a portal
+        # request or a node-targeted lease may be the only source of a
+        # dialable public host.  Drivers with a bespoke presenter receive the
+        # same context directly; the default presenter must not silently drop
+        # it on the way to build_client_config.
+        config = await self.build_client_config(account, context)
         return profile_from_client_config(config, account=account)
 
     # ------------------------------------------------------------------ #

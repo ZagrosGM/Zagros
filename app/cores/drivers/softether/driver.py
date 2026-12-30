@@ -1637,6 +1637,7 @@ class SoftEtherDriver(BaseCoreDriver):
             await asyncio.to_thread(self._backend.user_delete, account_id)
         for account_id in stale:
             self._accounts.pop(account_id, None)
+            self._usage.forget(account_id)
         for account in accounts:
             await self.create_account(account)
 

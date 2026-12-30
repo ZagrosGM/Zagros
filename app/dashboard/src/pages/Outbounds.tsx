@@ -251,6 +251,11 @@ function OutboundDialog({ outbound, isNew, takenNames, schemas, onClose, onSave 
   const schema: OutboundKindSchema | undefined = schemas[ob.kind];
   const props = schema?.properties ?? {};
   const required = new Set(schema?.required ?? []);
+  const policyCore = String(s.policy_core ?? props.policy_core?.default ?? "sing-box");
+  const coreMethodOptions = props.method?.["x-core-options"]?.[policyCore]
+    ?? props.method?.enum ?? [];
+  const methodInvalid = ob.kind === "shadowsocks" && s.method !== undefined
+    && !coreMethodOptions.includes(String(s.method));
 
   const coresQ = useQuery({
     queryKey: ["zagros", "cores"],
@@ -346,16 +351,22 @@ function OutboundDialog({ outbound, isNew, takenNames, schemas, onClose, onSave 
         return `${key} is required for kind "${ob.kind}"`;
     }
     if (ob.kind === "core" && !String(s.core_id ?? "")) return "choose the core to chain";
+    if (methodInvalid) return `cipher "${String(s.method)}" is not supported by ${policyCore}`;
     return "";
   };
 
   const save = () => {
     const err = validate();
     if (err) return setError(err);
-    // drop hidden transport/security leaves so only effective settings persist
+    // Drop hidden transport/security leaves, but materialize schema defaults:
+    // a select displays its default even when the operator never touched it.
+    // Unknown/imported keys are retained rather than silently discarded.
     const cleaned: Record<string, unknown> = {};
-    for (const [key, value] of Object.entries(s)) {
-      const group = (props[key]?.["x-group"]) ?? undefined;
+    const keys = new Set([...Object.keys(s), ...Object.keys(props)]);
+    for (const key of keys) {
+      const field = props[key];
+      const value = s[key] === undefined ? field?.default : s[key];
+      const group = field?.["x-group"] ?? undefined;
       if ((group === "transport" || group === "security") && !visible(key, group)) continue;
       if (value === "" || value === undefined) continue;
       cleaned[key] = value;
@@ -469,7 +480,9 @@ function OutboundDialog({ outbound, isNew, takenNames, schemas, onClose, onSave 
               <div className="grid gap-4 sm:grid-cols-2">
                 {fields.map(([key, f]) => {
                   const widget = f["x-widget"] ?? "text";
-                  const value = s[key];
+                  const value = s[key] === undefined ? f.default : s[key];
+                  const options = key === "method" && ob.kind === "shadowsocks"
+                    ? coreMethodOptions : f.enum;
                   if (ob.kind === "core" && key === "core_id") {
                     return (
                       <Field key={key} label={td(f.title ?? key)} hint={td(f.description)} required>
@@ -490,9 +503,23 @@ function OutboundDialog({ outbound, isNew, takenNames, schemas, onClose, onSave 
                   }
                   return (
                     <Field key={key} label={td(f.title ?? key)} hint={td(f.description)} required={required.has(key)}>
-                      {f.enum ? (
-                        <Select value={String(value ?? f.default ?? "")} onChange={(e) => setS({ [key]: e.target.value })}>
-                          {f.enum.map((o) => <option key={o} value={o}>{o === "" ? "—" : o}</option>)}
+                      {options ? (
+                        <Select value={String(value ?? "")} onChange={(e) => {
+                          if (key === "policy_core" && ob.kind === "shadowsocks") {
+                            const nextCore = e.target.value;
+                            const nextOptions = props.method?.["x-core-options"]?.[nextCore] ?? [];
+                            const current = String(s.method ?? props.method?.default ?? "");
+                            const normalized = nextCore === "xray" && current === "chacha20-poly1305"
+                              ? "chacha20-ietf-poly1305" : current;
+                            setS({
+                              policy_core: nextCore,
+                              method: nextOptions.includes(normalized) ? normalized : nextOptions[0] ?? "",
+                            });
+                          } else {
+                            setS({ [key]: e.target.value });
+                          }
+                        }}>
+                          {options.map((o) => <option key={o} value={o}>{o === "" ? "—" : o}</option>)}
                         </Select>
                       ) : widget === "textarea" ? (
                         <div className="space-y-1.5">
@@ -561,6 +588,11 @@ function OutboundDialog({ outbound, isNew, takenNames, schemas, onClose, onSave 
         <label className="flex items-center gap-2.5 text-sm text-content-2">
           <Switch checked={ob.enabled} onChange={(v) => setOb({ ...ob, enabled: v })} label={t("enabled")} />{t("enabled")}</label>
       </div>
+      {methodInvalid && (
+        <p role="alert" className="mt-3 rounded-xl border border-warn/40 bg-warn-soft px-3 py-2 text-xs text-warn">
+          Cipher “{String(s.method)}” is not supported by {policyCore}. Choose a listed cipher or change the execution core.
+        </p>
+      )}
       {error && <p role="alert" className="mt-3 rounded-xl border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-danger">{error}</p>}
     </Dialog>
   );

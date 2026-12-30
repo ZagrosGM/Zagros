@@ -3,6 +3,8 @@ from typing import TYPE_CHECKING
 
 
 from app import xray
+from app.cores.exceptions import CoreError
+from app.cores.shadowsocks import is_ss2022_method, ss2022_user_client
 from app.models.user import UserResponse
 from app.utils.concurrency import threaded_function
 from xray_api import XRay as XRayAPI
@@ -86,6 +88,43 @@ def _sanitize_account_flow(account: Account, inbound: dict) -> None:
         account.flow = XTLSFlows.NONE
 
 
+def _account_for_inbound(proxy_type, email: str, settings: dict, inbound: dict):
+    """Build the classic or SS-2022 account appropriate for this listener."""
+    protocol = str(getattr(proxy_type, "value", proxy_type) or "")
+    settings = dict(settings)
+    if protocol != "shadowsocks":
+        return proxy_type.account_model(email=email, **settings)
+    nested = inbound.get("settings") or {}
+    listener_method = str(
+        inbound.get("method") or nested.get("method") or ""
+    ).strip().lower()
+    account_method = str(settings.get("method") or "").strip().lower()
+    method = listener_method or account_method
+    if is_ss2022_method(method):
+        server_key = (
+            inbound.get("password") or inbound.get("key") or inbound.get("ipsk")
+            or nested.get("password") or nested.get("key")
+        )
+        if not server_key:
+            raise CoreError(
+                f"SS-2022 inbound '{inbound.get('tag')}' has no server iPSK"
+            )
+        try:
+            normalized = ss2022_user_client(settings, method, server_key)
+        except ValueError as exc:
+            raise CoreError(str(exc)) from exc
+        from xray_api.types.account import Shadowsocks2022Account
+
+        return Shadowsocks2022Account(
+            email=email, key=normalized["password"], method=method
+        )
+    if is_ss2022_method(account_method):
+        if not listener_method:
+            raise CoreError(f"SS-2022 user '{email}' needs an SS-2022 listener")
+        settings["method"] = listener_method
+    return proxy_type.account_model(email=email, **settings)
+
+
 def add_user(dbuser: "DBUser"):
     user = UserResponse.model_validate(dbuser)
     email = f"{dbuser.id}.{dbuser.username}"
@@ -98,7 +137,9 @@ def add_user(dbuser: "DBUser"):
                 proxy_settings = user.proxies[proxy_type].dict(no_obj=True)
             except KeyError:
                 pass
-            account = proxy_type.account_model(email=email, **proxy_settings)
+            account = _account_for_inbound(
+                proxy_type, email, proxy_settings, inbound
+            )
 
             _sanitize_account_flow(account, inbound)
 
@@ -126,7 +167,9 @@ def update_user(dbuser: "DBUser"):
                 proxy_settings = user.proxies[proxy_type].dict(no_obj=True)
             except KeyError:
                 pass
-            account = proxy_type.account_model(email=email, **proxy_settings)
+            account = _account_for_inbound(
+                proxy_type, email, proxy_settings, inbound
+            )
 
             _sanitize_account_flow(account, inbound)
 

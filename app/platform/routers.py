@@ -897,8 +897,11 @@ def _legacy_owned_usernames(username: str) -> set[str]:
 @zagros_admin_router.get("/dashboard/snapshot")
 async def dashboard_snapshot(runtime=Depends(get_runtime)):
     admin = _current_admin.get()
+    if admin is None:
+        # Never turn a missing/failed auth context into panel-wide data.
+        raise HTTPException(status_code=401, detail="Not authenticated")
     snapshot = await runtime.dashboard.snapshot()
-    if admin is None or getattr(admin, "is_sudo", True):
+    if getattr(admin, "is_sudo", False):
         return snapshot
     # f-reseller-2: the overview snapshot is PANEL-WIDE — user totals of all
     # admins, per-core gauges, core/session tables, node names + PUBLIC IPs
@@ -921,10 +924,14 @@ async def dashboard_snapshot(runtime=Depends(get_runtime)):
         # (platform ``users.admin_id`` stays NULL until a mirror row exists,
         # so the platform link alone showed resellers 0 users).
         username = getattr(admin, "username", None)
-        platform_id = getattr(admin, "id", None)
         legacy_names = _legacy_owned_usernames(username) if username else set()
         with runtime.session_factory() as s:
-            if platform_id is None and username:
+            # Legacy and platform admin IDs belong to different engines.  The
+            # authenticated object may not even have an ID (the real guard
+            # publishes a Pydantic Admin), so never trust an engine-local ID
+            # here: resolve the platform mirror strictly by username.
+            platform_id = None
+            if username:
                 platform_id = s.scalar(select(AdminModel.id).where(
                     AdminModel.username == username))
             clauses = []
@@ -961,6 +968,10 @@ async def dashboard_snapshot(runtime=Depends(get_runtime)):
         "usage_by_core": [],
         "cores": [],
         "nodes": [],
+        # These two gauges are panel-wide, not reseller-scoped.  Keep the
+        # keys for the SPA contract without disclosing the global values.
+        "devices_active": 0,
+        "sessions_active": 0,
         "routing_status": DeploymentStatusView(),
         "outbound_status": DeploymentStatusView(),
         # core/node health alerts leak infrastructure state; quota alerts
@@ -1194,9 +1205,15 @@ def _resolve_certificate_ref(runtime, spec: InboundSpec) -> None:
     inline PEM pair drivers already understand — with REAL validation
     (parse + key-matches-cert + expiry surfaced), never trust by name.
     Mutates the spec in place; ref always wins over pasted content."""
-    ref = spec.settings.pop("certificate_ref", None)
-    if not ref:
+    ref = spec.settings.get("certificate_ref")
+    if ref is None:
         return
+    if not str(ref).strip():
+        # An explicit empty controller means "use paste/path instead"; do not
+        # leave a stale managed reference behind during an edit.
+        spec.settings.pop("certificate_ref", None)
+        return
+    ref = str(ref).strip()
     from pathlib import Path
 
     data_dir = _certs_data_dir(runtime)
@@ -1219,6 +1236,16 @@ def _resolve_certificate_ref(runtime, spec: InboundSpec) -> None:
         raise HTTPException(422, f"certificate '{ref}' and its private key do NOT match")
     spec.settings["certificate"] = cert_pem.decode()
     spec.settings["certificate_key"] = key_pem.decode()
+    if spec.protocol == "webproxy":
+        # WEB entries are flat Studio documents.  Keep the stable registry
+        # handle alongside the materialized pair so a later edit can restore
+        # the picker and, importantly, re-read a rotated managed certificate
+        # instead of silently pinning the old PEM forever.  Other cores keep
+        # the historical inline-only contract (their native translators do
+        # not know this UI-only key).
+        spec.settings["certificate_ref"] = ref
+    else:
+        spec.settings.pop("certificate_ref", None)
 
 
 @zagros_admin_router.post("/studio/{core_id}/wizard/inbound")
@@ -1320,6 +1347,23 @@ async def studio_wizard_preview(core_id: str, spec: InboundSpec,
         result = await runtime.studio.wizard_preview_inbound(driver, spec)
     except StudioError as exc:
         raise HTTPException(422, str(exc)) from exc
+    return result
+
+
+@zagros_admin_router.post("/studio/{core_id}/wizard/preview/{tag}")
+async def studio_wizard_update_preview(core_id: str, tag: str, spec: InboundSpec,
+                                       runtime=Depends(get_runtime)):
+    """Preview the actual tagged update, not a create-style append.
+
+    The edit dialog uses this endpoint so its diff and validation describe the
+    same merge/preservation operation that PUT will perform.
+    """
+    driver = _driver_or_404(runtime, core_id)
+    _resolve_certificate_ref(runtime, spec)
+    try:
+        result = await runtime.studio.wizard_preview_update_inbound(driver, tag, spec)
+    except StudioError as exc:
+        raise _studio_error(exc) from exc
     return result
 
 

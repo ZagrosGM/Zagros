@@ -1,0 +1,16 @@
+{
+  "version": "2.6.0",
+  "source": "https://github.com/Arman2122/mtg-proxy/releases/download/v2.6.0/mtg-proxy-2.6.0-linux-amd64.tar.gz",
+  "sha256": "7e809c7643ef07fd1128762746098d9922eaed24fb11530de47a895b9e5292c8",
+  "architectures": {
+    "amd64": {
+      "source": "https://github.com/Arman2122/mtg-proxy/releases/download/v2.6.0/mtg-proxy-2.6.0-linux-amd64.tar.gz",
+      "sha256": "7e809c7643ef07fd1128762746098d9922eaed24fb11530de47a895b9e5292c8"
+    },
+    "arm64": {
+      "source": "https://github.com/Arman2122/mtg-proxy/releases/download/v2.6.0/mtg-proxy-2.6.0-linux-arm64.tar.gz",
+      "sha256": "88697245d2c6e2715384867334ad309ebee30e16be5161076a6c95700068dc6a"
+    }
+  },
+  "license": "https://github.com/Arman2122/mtg-proxy/blob/v2.6.0/LICENSE"
+}

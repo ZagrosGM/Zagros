@@ -1770,6 +1770,25 @@ def test_full_replay_still_prunes_unknown_accounts() -> None:
     asyncio.run(run())
 
 
+def test_scoped_fallback_prune_forgets_usage_state() -> None:
+    """The compatibility backend must clean both driver-side ledgers."""
+    async def run() -> None:
+        # FakeSEBackend deliberately has no users_reconcile, so this exercises
+        # the compatibility path rather than the production batch path.
+        driver, backend = _driver()
+        await driver.sync_accounts([_account(1, "alice"), _account(2, "bob")])
+        assert "2.bob" in driver._usage.baseline_snapshot()
+
+        await driver.sync_accounts([], prune=["2.bob"])
+
+        assert set(backend.users) == {"1.alice"}
+        assert set(driver._accounts) == {"1.alice"}
+        assert "2.bob" not in driver._usage.baseline_snapshot()
+        assert "1.alice" in driver._usage.baseline_snapshot()
+
+    asyncio.run(run())
+
+
 # --------------------------------------------------------------------- #
 # issue #5 bug E — the factory listener prune must be flushed and
 # re-checked against the live ListenerList on every start

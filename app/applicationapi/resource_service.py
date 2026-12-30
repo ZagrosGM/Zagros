@@ -86,7 +86,7 @@ class ApplicationResourceService:
         return DeviceRevokeResult.model_validate(result)
 
     async def list_configs(self, *, signed: SignedRequest,
-                           access_token: str) -> ApplicationConfigList:
+                           access_token: str, delivery_context=None) -> ApplicationConfigList:
         context = await self._authorize(
             signed=signed, access_token=access_token)
         accounts = await self.online_data.get_core_accounts(context.user_id)
@@ -113,7 +113,12 @@ class ApplicationResourceService:
                 # f-appinbounds-2: one item per usable inbound — an operator
                 # with two hysteria2 inbounds gets two entries, each pinned
                 # to its listener through the grant's inbound_tag.
-                items = await driver.client_config_items(account)
+                # Listing is a delivery operation too: WEB and legacy
+                # MTProto need the same public-host context that the later
+                # sealed deliver_config call receives.  Otherwise a valid
+                # listener is incorrectly marked unavailable (or an item is
+                # built with a different host than the envelope).
+                items = await driver.client_config_items(account, delivery_context)
                 if not items:
                     raise CoreError("no usable inbound advertised")
                 for config in items:

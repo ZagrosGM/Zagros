@@ -418,7 +418,7 @@ def share_url_for_outbound(outbound: dict[str, Any], remark: str) -> str:
 
 _SECRET_TOKENS = ("password", "secret", "private", "psk", "passphrase", "token")
 _SECRET_EXACT = {"uuid", "id", "key"}
-_FIELD_SKIP_KEYS = {"format", "profile", "url", "hint", "note"}
+_FIELD_SKIP_KEYS = {"format", "profile", "url", "tg_url", "tg_links", "hint", "note"}
 _NOTE_KEYS = ("hint", "note")
 
 
@@ -511,6 +511,29 @@ def profile_from_client_config(
     if fields:
         section.artifacts.append(DeliveryArtifact(
             kind=ArtifactKind.FIELDS, label="Connection details", fields=fields,
+        ))
+    # Telegram deep links are delivery artifacts, not credential-table rows.
+    # Drivers may provide one ``tg_url`` or a mode-aware ``tg_links`` list;
+    # both contain the user's secret by design and stay inside the sealed
+    # delivery channel rather than being logged or rendered as public metadata.
+    telegram_links = payload.get("tg_links")
+    if isinstance(telegram_links, list) and telegram_links:
+        for item in telegram_links:
+            if isinstance(item, dict) and item.get("url"):
+                mode = str(item.get("mode") or "").strip()
+                label = "Open in Telegram" + (f" — {mode}" if mode else "")
+                section.artifacts.append(DeliveryArtifact(
+                    kind=ArtifactKind.LINK, label=label, content=str(item["url"]), qr=True,
+                ))
+            elif isinstance(item, str) and item:
+                section.artifacts.append(DeliveryArtifact(
+                    kind=ArtifactKind.LINK, label="Open in Telegram",
+                    content=item, qr=True,
+                ))
+    elif payload.get("tg_url"):
+        section.artifacts.append(DeliveryArtifact(
+            kind=ArtifactKind.LINK, label="Open in Telegram",
+            content=str(payload["tg_url"]), qr=True,
         ))
     for note_key in _NOTE_KEYS:
         if payload.get(note_key):

@@ -90,6 +90,42 @@ def _legacy_expire_dt(user: Any) -> datetime | None:
         return None
 
 
+def _apply_mtproto_web_policy(user: Any, account: UserAccount) -> None:
+    """Copy unified user policy into the WEB account's sealed settings.
+
+    mtg-proxy has native expiry/speed/address/connection limits, while data
+    quota stays in Zagros's shared SQL quota store.  Keeping the policy in the
+    account row makes it survive hydration and avoids a second, conflicting
+    quota reset state machine inside the relay.
+    """
+    from app.cores.drivers.mtproto.mtg_backend import is_web_protocol
+
+    if not (is_web_protocol(account.protocol) or is_web_protocol(
+            account.settings.get("protocol") or account.settings.get("type"))):
+        return
+    expire = getattr(user, "expire_at", None)
+    if expire is None:
+        expire = _legacy_expire_dt(user)
+    data_limit = getattr(user, "data_limit_bytes", None)
+    if data_limit is None:
+        data_limit = getattr(user, "data_limit", None)
+    account.expire_at = expire
+    account.data_limit_bytes = int(data_limit) if data_limit else None
+    values = {
+        "expire_at": expire.isoformat() if hasattr(expire, "isoformat") else expire,
+        "data_limit_bytes": account.data_limit_bytes,
+        "ip_limit": getattr(user, "ip_limit", None),
+        "device_limit": getattr(user, "device_limit", None),
+        "download_limit_mbps": getattr(user, "download_limit_mbps", None),
+        "upload_limit_mbps": getattr(user, "upload_limit_mbps", None),
+    }
+    for key, value in values.items():
+        if value in (None, "") or (key != "expire_at" and not value):
+            account.settings.pop(key, None)
+        else:
+            account.settings[key] = value
+
+
 def _legacy_used_bytes(user: Any) -> int:
     used = getattr(user, "used_traffic", None)
     try:
@@ -420,6 +456,7 @@ async def apply_grants(runtime, user: Any, platform_id: int,
                 user_id=platform_id, username=user.username, account_id=account_id,
                 protocol=protocol, enabled=active, settings=settings,
             )
+            _apply_mtproto_web_policy(user, account)
             try:
                 driver = runtime.core_manager.get(core_id)
                 if previous:
@@ -584,6 +621,14 @@ async def reconcile_accounts_after_inbound_change(runtime, core_id: str) -> dict
                 account_id=acc["account_id"], protocol=acc["protocol"],
                 enabled=acc["enabled"], settings=settings,
             )
+            from app.cores.drivers.mtproto.mtg_backend import is_web_protocol
+
+            if is_web_protocol(model.protocol) or is_web_protocol(
+                    model.settings.get("protocol") or model.settings.get("type")):
+                owner = await asyncio.to_thread(
+                    runtime.users.get_user, int(acc["user_id"]))
+                if owner is not None:
+                    _apply_mtproto_web_policy(owner, model)
             await runtime.core_manager.get(core_id).update_account(model)
             if model.settings != before:
                 await asyncio.to_thread(

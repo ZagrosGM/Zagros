@@ -141,8 +141,10 @@ def init_config():
         if not re.fullmatch("[0-9a-fA-F]{32}", secret):
             fixed_secret = re.sub(r"[^0-9a-fA-F]", "", secret).zfill(32)[:32]
 
-            print_err("Bad secret for user %s, should be 32 hex chars, got %s. " % (user, secret))
-            print_err("Changing it to %s" % fixed_secret)
+            # Never write credential material to the panel/core log.  The
+            # normalized value stays in the rendered config, not in stderr.
+            print_err("Bad secret for user %s, should be 32 hex chars" % user)
+            print_err("Changing it to a normalized secret")
 
             conf_dict["USERS"][user] = fixed_secret
 
@@ -2207,14 +2209,14 @@ def print_tg_info():
                 params_encoded = urllib.parse.urlencode(params, safe=':')
                 classic_link = "tg://proxy?{}".format(params_encoded)
                 proxy_links.append({"user": user, "link": classic_link})
-                print("{}: {}".format(user, classic_link), flush=True)
+                # Telegram links contain the user's secret.  Keep them for the
+                # optional metrics contract, but never print them to proxy.log.
 
             if config.MODES["secure"]:
                 params = {"server": ip, "port": config.PORT, "secret": "dd" + secret}
                 params_encoded = urllib.parse.urlencode(params, safe=':')
                 dd_link = "tg://proxy?{}".format(params_encoded)
                 proxy_links.append({"user": user, "link": dd_link})
-                print("{}: {}".format(user, dd_link), flush=True)
 
             if config.MODES["tls"]:
                 tls_secret = "ee" + secret + config.TLS_DOMAIN.encode().hex()
@@ -2225,14 +2227,11 @@ def print_tg_info():
                 params_encoded = urllib.parse.urlencode(params, safe=':')
                 tls_link = "tg://proxy?{}".format(params_encoded)
                 proxy_links.append({"user": user, "link": tls_link})
-                print("{}: {}".format(user, tls_link), flush=True)
 
         if secret in ["00000000000000000000000000000000", "0123456789abcdef0123456789abcdef",
                       "00000000000000000000000000000001"]:
-            msg = "The default secret {} is used, this is not recommended".format(secret)
-            print(msg, flush=True)
-            random_secret = "".join(myrandom.choice("0123456789abcdef") for i in range(32))
-            print("You can change it to this random secret:", random_secret, flush=True)
+            print("The default secret is used, this is not recommended; "
+                  "choose a unique secret in the panel", flush=True)
             print_default_warning = True
 
     if config.TLS_DOMAIN == "www.google.com":

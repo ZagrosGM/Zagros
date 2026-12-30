@@ -67,7 +67,7 @@ jobs:
           echo "release $tag == __version__ $declared ✓"
 
   docker:
-    name: Docker build → GHCR (amd64)
+    name: Docker build → GHCR (multi-arch)
     needs: [test]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
@@ -172,6 +172,20 @@ jobs:
             cp "$found" "/tmp/accel-bundle/lib/accel-ppp/$module"
           done
 
+      - name: Fetch mtg-proxy runtime
+        run: |
+          arch="${{ matrix.arch }}"
+          manifest="vendor/mtg-proxy/manifest.json"
+          version="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["version"])' "$manifest")"
+          url="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["architectures"][sys.argv[2]]["source"])' "$manifest" "$arch")"
+          expected="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["architectures"][sys.argv[2]]["sha256"])' "$manifest" "$arch")"
+          curl -fL --retry 3 --proto '=https' --tlsv1.2 -o /tmp/mtg-proxy.tar.gz "$url"
+          echo "$expected  /tmp/mtg-proxy.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/mtg-proxy
+          tar -xzf /tmp/mtg-proxy.tar.gz -C /tmp/mtg-proxy --strip-components=1
+          install -m 0755 /tmp/mtg-proxy/mtg-proxy /tmp/mtg-proxy-bin
+          /tmp/mtg-proxy-bin --version | grep -F "mtg-proxy ${version}"
+
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
@@ -189,9 +203,13 @@ jobs:
         run: |
           pyinstaller --clean --noconfirm zagros.spec
           cp -a /tmp/accel-bundle dist/zagros/accel-ppp
+          install -m 0755 /tmp/mtg-proxy-bin dist/zagros/mtg-proxy
 
-      - name: Smoke test frozen migrations and hostctl
-        run: tests/offline/frozen-smoke.sh dist/zagros/zagros
+      - name: Smoke test frozen migrations, hostctl, and bundled mtg-proxy
+        run: |
+          tests/offline/frozen-smoke.sh dist/zagros/zagros
+          test -x dist/zagros/mtg-proxy
+          dist/zagros/mtg-proxy --version | grep -F 'mtg-proxy'
 
       - name: Package tarball with offline-install.sh
         run: |

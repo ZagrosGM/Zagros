@@ -18,6 +18,11 @@ from app.cores.outbounds.model import (
     SOFTETHER_CLIENT_LIMITATION,
     OutboundKind,
 )
+from app.cores.shadowsocks import (
+    SS_OUTBOUND_METHODS_BY_CORE,
+    SS_OUTBOUND_METHOD_ORDER,
+    ss_outbound_methods,
+)
 
 _NETWORKS = ["tcp", "kcp", "ws", "http", "grpc", "quic",
              "httpupgrade", "splithttp", "xhttp"]
@@ -230,12 +235,24 @@ _KIND_SCHEMAS: dict[OutboundKind, dict] = {
         description="Trojan upstream (TLS mandatory)"),
     OutboundKind.SHADOWSOCKS: _schema(
         {**_server_fields(), **_policy_core_field(),
-         "method": _select("method", "cipher", group="auth",
-                           options=["2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm",
-                                    "2022-blake3-chacha20-poly1305",
-                                    "aes-128-gcm", "aes-256-gcm",
-                                    "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305"],
-                           default="aes-256-gcm"),
+         "method": {
+             **_select(
+                 "method", "cipher", group="auth",
+                 options=[method for method in SS_OUTBOUND_METHOD_ORDER
+                          if method in ss_outbound_methods()],
+                 default="aes-256-gcm",
+                 hint=("cipher choices depend on the selected execution core; "
+                       "outbound support does not imply inbound/account support"),
+             ),
+             # The dashboard uses this when policy_core changes.  Keep the
+             # union in ``enum`` for API clients, but never treat it as a
+             # promise that both engines accept every value.
+             "x-core-options": {
+                 core: [method for method in SS_OUTBOUND_METHOD_ORDER
+                        if method in methods]
+                 for core, methods in SS_OUTBOUND_METHODS_BY_CORE.items()
+             },
+         },
          "password": _str("password", "password", group="auth", secret=True),
          "plugin": _str("plugin", "plugin (optional)", group="transport"),
          "plugin_opts": _str("plugin_opts", "plugin options (optional)", group="transport")},

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import difflib
 import json
 from typing import Any, Protocol
@@ -95,6 +96,23 @@ class InboundSpec(BaseModel):
     listen: str | None = None
     port: int = Field(ge=1, le=65535)
     settings: dict[str, Any] = Field(default_factory=dict)
+    # Edit-only preservation marker.  A native/legacy inbound can be edited
+    # through the common listener fields without translating or discarding
+    # its core-specific JSON.  Create requests ignore this flag.
+    preserve_existing: bool = False
+    # Full native/legacy entry supplied by the dashboard's tree editor.  The
+    # protocol/type identity is checked against the stored entry before this
+    # document replaces it; all other fields are intentionally editable.
+    raw: dict[str, Any] | None = None
+
+
+# Fields whose blank/write-only representation means "keep the stored value".
+# They must survive a visual edit even when the browser does not send the
+# secret back (certificates, passwords, WireGuard keys, ...).
+_WRITE_ONLY_INBOUND_FIELDS = frozenset({
+    "password", "certificate", "certificate_key", "private_key",
+    "preshared_keys", "ipsec_psk", "public_key",
+})
 
 
 def _entry_fingerprint(entry: Any) -> str:
@@ -206,8 +224,14 @@ class ConfigStudioService:
     # ------------------------------------------------------------------ #
     # Inbound Wizard
     # ------------------------------------------------------------------ #
-    def wizard_patch(self, driver: BaseCoreDriver, spec: InboundSpec) -> list[PatchOperation]:
-        """Translate the structured wizard input into patch operations."""
+    def wizard_patch(self, driver: BaseCoreDriver, spec: InboundSpec, *,
+                     for_update: bool = False) -> list[PatchOperation]:
+        """Translate the structured wizard input into patch operations.
+
+        Update staging performs the stored-entry identity check in
+        ``_merge_update_entry`` so it can report the precise immutable-field
+        error.  Create staging validates the raw/spec identity here instead.
+        """
         path = driver.metadata.studio_inbounds_path
         if not path:
             raise WizardUnsupportedError(
@@ -215,6 +239,37 @@ class ConfigStudioService:
                 "the studio (no studio_inbounds_path declared by its driver) — "
                 "edit its raw document in Advanced Mode instead."
             )
+        if spec.raw is not None:
+            # A raw/tree edit is a complete native entry, not a set of wizard
+            # hints.  Honor it for CREATE as well as UPDATE; otherwise a clone
+            # would silently become a flat entry with empty settings.
+            entry = copy.deepcopy(spec.raw)
+            identities = [
+                str(entry[key]) for key in ("protocol", "type") if key in entry
+            ]
+            if not for_update and any(value != str(spec.protocol) for value in identities):
+                raise StudioError(
+                    f"raw inbound protocol/type does not match '{spec.protocol}'"
+                )
+            entry["tag"] = spec.tag
+            if "listen" in entry or spec.listen is not None:
+                entry["listen"] = spec.listen
+            # Preserve the native port key.  In particular, never leave a
+            # sing-box document with both strict listen_port and legacy port.
+            native_singbox = bool(
+                entry.get("type") and ("listen_port" in entry or "port" in entry)
+            )
+            if native_singbox and "listen_port" in entry:
+                entry["listen_port"] = spec.port
+                entry.pop("port", None)
+            elif native_singbox:
+                entry["port"] = spec.port
+            elif "listen_port" in entry and "type" not in entry:
+                entry["listen_port"] = spec.port
+            else:
+                entry["port"] = spec.port
+            return [PatchOperation(op="add", path=f"{path}/-", value=entry)]
+
         entry: dict[str, Any] = {
             "tag": spec.tag,
             "listen": spec.listen,
@@ -264,9 +319,166 @@ class ConfigStudioService:
         + unified diff WITHOUT persisting or materializing anything."""
         return await self.preview(driver, await self._wizard_ops(driver, spec))
 
+    async def wizard_preview_update_inbound(self, driver: BaseCoreDriver,
+                                            tag: str, spec: InboundSpec) -> PreviewResult:
+        """Preview the exact tagged UPDATE, including raw-field preservation.
+
+        Edit mode must never run the create preview: that would append a second
+        listener and could show a valid result for a different operation.
+        """
+        return await self.wizard_stage_update(driver, tag, spec)
+
     def _inbound_items(self, doc: dict[str, Any], path: str) -> list[Any]:
         items = doc.get(path.strip("/"), []) if isinstance(doc, dict) else []
         return items if isinstance(items, list) else []
+
+    @staticmethod
+    def _native_inbound_kind(entry: Any) -> str | None:
+        """Recognize the two native shapes used by the Studio exporters.
+
+        Xray stores native ``settings``/``streamSettings`` objects, while
+        sing-box stores ``type``/``listen_port``.  They are not interchangeable
+        with the flat wizard representation; in particular, adding a flat
+        ``protocol`` key to a sing-box native entry would make the real binary
+        reject an unknown field.
+        """
+        if not isinstance(entry, dict):
+            return None
+        # Check the sing-box native shape first: some native protocol cells
+        # also have a generic settings object, which must not make them look
+        # like Xray's streamSettings/settings pair.
+        if entry.get("type") and ("listen_port" in entry or "port" in entry):
+            return "singbox"
+        if "streamSettings" in entry or "settings" in entry:
+            return "xray"
+        return None
+
+    @staticmethod
+    def _merge_common_fields(existing: dict[str, Any],
+                             proposed: dict[str, Any]) -> dict[str, Any]:
+        """Update only listener identity/address fields, preserving the rest.
+
+        This is the safe path for raw/native inbounds: nested native settings
+        are left byte-for-byte intact (apart from JSON deep-copy), and unknown
+        top-level keys are retained too.
+        """
+        merged = copy.deepcopy(existing)
+        native = ConfigStudioService._native_inbound_kind(existing)
+        if native == "singbox":
+            # Preserve the native key that is actually present.  Accepting a
+            # legacy ``port`` row must not add a second, unknown listen_port.
+            port_target = ("listen_port" if "listen_port" in existing
+                           else "port" if "port" in existing else "listen_port")
+        else:
+            port_target = "port"
+        mapping = {
+            "tag": "tag", "listen": "listen", "port": port_target,
+            # Protocol/type is identity, not a common listener field.  The
+            # preservation editor never converts a raw/native row, and a
+            # missing blueprint must not write its UI fallback ("unknown")
+            # into the stored document.
+        }
+        for source, target in mapping.items():
+            if source in proposed:
+                merged[target] = copy.deepcopy(proposed[source])
+        return merged
+
+    def _wizard_known_fields(self, driver: BaseCoreDriver,
+                             spec: InboundSpec) -> set[str]:
+        """Fields owned by the wizard, used only for deliberate clearing.
+
+        Unknown/raw keys are never in this set and therefore survive an edit.
+        A missing blueprint (third-party test/core driver) simply reduces the
+        set to the common fields plus the submitted settings.
+        """
+        # certificate_ref is a controller, not write-only secret material:
+        # omitting it while switching a WEB entry to paste/path must clear the
+        # old reference instead of resurrecting it on the next edit.
+        known = {"tag", "listen", "port", "protocol", "transport", "security",
+                 "certificate_ref"}
+        known.update(spec.settings)
+        try:
+            from app.studio.wizard import blueprint_for
+
+            blueprint = blueprint_for(driver.metadata.id)
+        except (KeyError, TypeError):
+            return known
+        protocol = next(
+            (p for p in blueprint.get("protocols", [])
+             if p.get("id") == spec.protocol), None)
+        protocols = [protocol] if protocol is not None else blueprint.get("protocols", [])
+        for item in protocols:
+            for transport in item.get("transports", []):
+                for security in transport.get("securities", []):
+                    known.update(field.get("key") for field in security.get("fields", [])
+                                 if field.get("key"))
+        return known
+
+    def _merge_update_entry(self, driver: BaseCoreDriver,
+                            existing: dict[str, Any], proposed: dict[str, Any],
+                            spec: InboundSpec) -> dict[str, Any]:
+        """Merge an edit without throwing away raw/core-specific state.
+
+        * Native entries take the common-field-only path for the legacy
+          preservation payload.  The explicit ``raw`` tree/raw payload is the
+          complete-edit exception: it replaces every non-identity field while
+          protocol/type remains immutable.  Other flat translation payloads
+          fail loudly instead of corrupting the native document.
+        * Flat wizard entries retain unknown keys.  Known keys omitted by the
+          form are cleared (so optional settings really can be cleared), except
+          for write-only secrets whose blank value explicitly means "keep".
+        * ``preserve_existing`` is the UI's raw/legacy edit mode: only common
+          listener fields are changed and every other key is preserved.
+        """
+        native = self._native_inbound_kind(existing)
+        if spec.raw is not None:
+            # The tree editor replaces the complete entry, not just the common
+            # listener fields.  Protocol identity is the one exception: it
+            # must remain the exact key/value of the stored native entry.
+            raw = copy.deepcopy(spec.raw)
+            for identity_key in ("protocol", "type"):
+                old_identity = existing.get(identity_key)
+                new_identity = raw.get(identity_key)
+                if old_identity is not None:
+                    if new_identity is None or str(new_identity) != str(old_identity):
+                        raise StudioError(
+                            f"inbound '{existing.get('tag')}' protocol/identity "
+                            f"'{identity_key}' cannot be changed")
+                elif new_identity is not None:
+                    raise StudioError(
+                        f"inbound '{existing.get('tag')}' cannot add a "
+                        f"protocol/identity field '{identity_key}'")
+            merged = self._merge_common_fields(raw, proposed)
+            # Keep the native listener key shape.  In particular, never leave
+            # sing-box with both its strict `listen_port` and a legacy `port`
+            # alias after a full edit.
+            if native == "singbox":
+                if "listen_port" in existing:
+                    merged.pop("port", None)
+                    merged["listen_port"] = spec.port
+                elif "port" in existing:
+                    merged.pop("listen_port", None)
+                    merged["port"] = spec.port
+            return merged
+        if native is not None:
+            if spec.settings and not spec.preserve_existing:
+                raise StudioError(
+                    f"inbound '{existing.get('tag')}' uses a native core "
+                    "configuration; edit its common listener fields with "
+                    "preserve_existing, or convert it explicitly instead of "
+                    "replacing its native settings")
+            return self._merge_common_fields(existing, proposed)
+        if spec.preserve_existing:
+            return self._merge_common_fields(existing, proposed)
+
+        merged = copy.deepcopy(existing)
+        known = self._wizard_known_fields(driver, spec)
+        for key in list(merged):
+            if (key in known and key not in proposed
+                    and key not in _WRITE_ONLY_INBOUND_FIELDS):
+                del merged[key]
+        merged.update(copy.deepcopy(proposed))
+        return merged
 
     async def _wizard_create_candidate(self, driver: BaseCoreDriver,
                                        spec: InboundSpec) -> PreviewResult:
@@ -325,7 +537,8 @@ class ConfigStudioService:
             raise StudioNotFoundError(
                 f"core '{driver.metadata.id}' has no inbound tagged '{tag}' "
                 f"(valid: {sorted(str(e.get('tag')) for e in items if isinstance(e, dict) and e.get('tag')) or '— none configured'})")
-        entry = self.wizard_patch(driver, spec)[0].value
+        proposed = self.wizard_patch(driver, spec, for_update=True)[0].value
+        entry = self._merge_update_entry(driver, items[idx], proposed, spec)
         if spec.tag != tag:
             # a rename must not fork a conflicting twin either
             twin = next((e for e in items

@@ -15,12 +15,14 @@ real driver translator and validated against the real binary
 * Xray: transports tcp/ws/httpupgrade/grpc/xhttp/mkcp — HTTP/2 and QUIC
   transports were REMOVED upstream ("migrated to XHTTP stream-one H2 & H3",
   old mKCP header/seed gone); REALITY only accepts VLESS/Trojan over
-  RAW/XHTTP/gRPC; ss-2022 ciphers are refused here (legacy account material
-  cannot be 2022 uPSKs — the sing-box core carries verified ss-2022).
+  RAW/XHTTP/gRPC. SS-2022 offers the two AES multi-user methods with
+  persistent iPSK and deterministic per-user uPSK provisioning; 2022-ChaCha
+  remains outside that multi-user path.
 * sing-box: no xhttp (Xray-only), no wireguard inbound (outbound-only in
   sing-box); shadowsocks has NO transport/tls sections at all; socks/mixed
   carry no TLS; naive REQUIRES TLS; generic quic transport requires TLS;
-  2022-blake3-chacha20-poly1305 is Xray-only.
+  2022-blake3-chacha20-poly1305 is available only in native/outbound modes,
+  not in either core's multi-user account list.
 
 Anything not offered here still works through Advanced Mode (raw JSON), but
 no matrix cell offered here may produce an unbootable config.
@@ -55,6 +57,11 @@ from __future__ import annotations
 import secrets
 
 from typing import Any
+
+from app.cores.shadowsocks import (
+    SS_ACCOUNT_METHOD_ORDER,
+    SS_ACCOUNT_METHODS_BY_CORE,
+)
 
 Field = dict[str, Any]
 Security = dict[str, Any]
@@ -523,13 +530,46 @@ def _xray_vless_transports() -> list[Transport]:
     return transports
 
 
-def _ss_field(*, allow_2022: bool) -> Field:
-    options = ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
-               "xchacha20-ietf-poly1305"]
-    if allow_2022:
-        options = ["2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", *options]
-    return _f("method", "cipher", "select", required=True, options=options,
-              default=options[0], section="general")
+def _ss_field(*, core: str) -> Field:
+    """Shadowsocks methods supported by *this core's panel account path*.
+
+    The binary and the panel are different capability boundaries.  In
+    particular, a cipher accepted in a single-user native config is not
+    necessarily usable by Zagros's multi-user account bridge.  Keep the two
+    lists explicit instead of copying a screenshot's unsupported choices into
+    both cores.
+    """
+    if core not in SS_ACCOUNT_METHODS_BY_CORE:
+        raise KeyError(core)
+    # This is deliberately the ACCOUNT matrix, not the broader outbound or
+    # native single-user matrix.  In particular sing-box accepts AES-192-GCM
+    # and 2022-AES in its multi-user path, while 2022-ChaCha/CFB/none do not.
+    options = [method for method in SS_ACCOUNT_METHOD_ORDER
+               if method in SS_ACCOUNT_METHODS_BY_CORE[core]]
+    if core == "xray":
+        help_text = (
+            "Required for every Shadowsocks listener. Classic AEAD methods "
+            "and the two AES SS-2022 methods are supported by the Xray "
+            "multi-user account bridge; SS-2022 provisions a persistent iPSK "
+            "and deterministic per-user uPSKs. The legacy chacha20-poly1305 "
+            "spelling is normalized to chacha20-ietf-poly1305 instead of being "
+            "shown as a duplicate option. TLS/REALITY is separate outer "
+            "transport security, not this cipher. 2022-ChaCha and ivCheck are "
+            "not offered in this multi-user mode."
+        )
+    else:
+        help_text = (
+            "Required for every Shadowsocks listener; TLS/REALITY is a separate "
+            "outer transport security where offered, not this cipher. These "
+            "methods are verified for sing-box multi-user inbounds, including "
+            "AES-192-GCM and the two 2022 AES methods. CFB, none, the "
+            "chacha20-poly1305 alias, and 2022-ChaCha are not offered in this "
+            "account mode; native/raw and outbound modes have separate rules."
+        )
+    return _f(
+        "method", "Encryption method", "select", required=True,
+        options=options, default=options[0], section="general", help=help_text,
+    )
 
 
 def _sec(id_: str, label: str, fields: list[Field]) -> Security:
@@ -714,7 +754,7 @@ def _xray_blueprint() -> list[Protocol]:
         #: sockopt/sniffing/allocate/mKCP tuning, is inherited.
         _proto("shadowsocks", "Shadowsocks", 8388,
                _extend(_xray_transports(reality=False),
-                       [UDP_RELAY_FIELD, _ss_field(allow_2022=False)],
+                       [UDP_RELAY_FIELD, _ss_field(core="xray")],
                        drop={"header_type", "path", "host", "http_method",
                              "request_headers", "response_status",
                              "response_reason", "response_headers"})),
@@ -810,7 +850,7 @@ def _singbox_blueprint() -> list[Protocol]:
         _proto("trojan", "Trojan", 8443,
                _singbox_proxy_transports(reality=True, none_too=False)),
         _proto("shadowsocks", "Shadowsocks", 8388, [
-            _tr("tcp", "TCP+UDP (in-protocol)", [_none([_ss_field(allow_2022=True)])]),
+            _tr("tcp", "TCP+UDP (in-protocol)", [_none([_ss_field(core="sing-box")])]),
         ]),
         _proto("socks", "SOCKS5 proxy", 1080, [
             _tr("tcp", "TCP (local proxy)", [_none(_proxy_user_fields(required=False))]),
@@ -1047,12 +1087,14 @@ def _softether_blueprint() -> list[Protocol]:
 
 
 def _mtproto_blueprint() -> list[Protocol]:
-    """MTProto proxy (vendored daemon). One TCP port serves every client
-    mode at once — classic DD-plane, secure (RANDOM padding) and fake-TLS
-    (secret<hex> / ee… links) are selected by the CLIENT's secret format,
-    not by server config — so the wizard has exactly one transport and no
-    security cells. Per-user ad tags ride the account, not the inbound."""
-    return [_proto(
+    """Legacy MTProto plus the mtg-proxy HTTPS-lane WEB transport.
+
+    The two protocols deliberately share the existing core and account
+    provisioning pipeline, but their listener and credential formats are not
+    interchangeable.  WEB has no TCP port in a Telegram client: it uses a
+    hostname, an ``dd`` secret and an HTTPS/CDN front end.
+    """
+    legacy = _proto(
         "mtproto", "MTProto proxy (Telegram)", 8585,
         [_tr("tcp", "TCP — classic + secure + fake-TLS on the same port", [
             _none([
@@ -1073,7 +1115,74 @@ def _mtproto_blueprint() -> list[Protocol]:
             ]),
         ])],
         reason=None,
-    )]
+    )
+
+    def web_common() -> list[Field]:
+        return [
+            _f("host", "Public WEB hostname", required=True, section="general",
+               placeholder="web.example.com",
+               help="bare hostname, no scheme or port; HTTPS/443 is the default, custom ports need matching client/CDN configuration"),
+            _f("cover_source", "Cover source", "select",
+               options=["directory", "upstream"], default="directory",
+               section="general",
+               help="Choose exactly one source. The selected controller is saved with the flat WEB entry; legacy rows are inferred from their concrete cover directory/upstream."),
+            _f("cover_dir", "Cover site directory", section="general",
+               required=True, depends_on={"cover_source": ["directory"]},
+               default="/var/lib/zagros/web-cover", placeholder="e.g. /srv/web-cover",
+               help="editable default; an empty directory is provisioned, never a generated website. Required when Cover source = directory"),
+            _f("cover_upstream", "Cover site upstream URL", section="general",
+               required=True, depends_on={"cover_source": ["upstream"]},
+               default="https://example.com/", placeholder="e.g. http://127.0.0.1:8080",
+               help="editable example upstream; replace it with your own site when needed. Required only when Cover source = upstream"),
+            _f("lanes", "HTTPS lanes", "int", default=4, section="transport",
+               help="parallel HTTP/2 lanes for the https-lanes carrier (1–8)"),
+            _f("base_path", "WEB API base path", section="advanced",
+               placeholder="/api/v1", help="optional mtg-proxy base-path override"),
+            _f("max_sessions", "Maximum carrier sessions", "int", default=1024,
+               section="advanced"),
+            _f("max_streams", "Maximum streams per session", "int", default=512,
+               section="advanced"),
+        ]
+
+    direct_fields = [
+        _f("certificate", "certificate (PEM)", "file", section="certificate",
+           help="browser-trusted certificate chain; required for direct HTTPS"),
+        _f("certificate_key", "private key (PEM)", "file", section="certificate",
+           help="matching unencrypted private key; written 0600 under the core data directory"),
+        _f("certificate_path", "certificate file path", section="certificate",
+           placeholder="/etc/letsencrypt/live/web.example.com/fullchain.pem"),
+        _f("certificate_key_path", "private key file path", section="certificate",
+           placeholder="/etc/letsencrypt/live/web.example.com/privkey.pem"),
+    ]
+    direct = _sec("tls", "Direct HTTPS — Zagros-managed certificate",
+                  [*web_common(), *direct_fields])
+    cdn = _sec("cdn", "HTTPS through a CDN / reverse proxy", [
+        _f("origin_port", "Origin HTTP port", "int", default=8080, section="transport",
+           help="private mtg-proxy HTTP listener; the CDN terminates public HTTPS (443 by default) and forwards here"),
+        _f("cdn", "CDN provider", "select",
+           options=["cloudflare", "arvancloud", "custom", "none"], default="cloudflare",
+           section="transport",
+           help="Cloudflare/ArvanCloud use their trusted ranges and real-client-IP header"),
+        _f("trusted_proxies", "Trusted proxy CIDRs", "textarea", section="transport",
+           placeholder="10.0.0.0/8\n192.168.0.0/16",
+           help="required for a custom CDN; one CIDR per line"),
+        _f("trusted_proxy_urls", "Trusted proxy IP feed URLs", "textarea", section="transport",
+           placeholder="https://example.com/ips-v4",
+           help="optional additional trusted CDN range feeds"),
+        _f("client_ip_header", "Authoritative client-IP header", section="transport",
+           placeholder="cf-connecting-ip",
+           help="only honored after a trusted CDN hop is proven"),
+        *web_common(),
+    ])
+    web = _proto(
+        "webproxy", "Telegram WEB Proxy (https-lanes)", 443,
+        [_tr("https", "HTTPS / HTTP2 — mtg-proxy https-lanes", [direct, cdn])],
+        # Keep 443 as the sensible default, but do not disable the port input:
+        # custom/CDN deployments can deliberately use another valid TCP port.
+        fixed_port=False,
+        reason=None,
+    )
+    return [legacy, web]
 
 
 # --------------------------------------------------------------------- #

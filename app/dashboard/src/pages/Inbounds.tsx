@@ -1,13 +1,15 @@
-// Inbounds — visual list + per-protocol creation wizard. The wizard maps a
-// structured spec through the studio service (preview → apply); no JSON is
-// ever shown to the operator.
+// Inbounds — visual list + per-protocol creation wizard. Creation maps a
+// structured spec through the studio service (preview → apply). Native edits
+// use the visual tree/raw editor with only the protocol identity locked.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, ChevronLeft, Copy, Eye, Loader2, Pencil, Plus, Trash2, Waypoints, Wand2, XCircle } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "../components/feedback";
+import { JsonTree } from "../components/JsonTree";
 import { ConfirmDialog, Dialog } from "../components/overlays";
 import { Badge, Button, Card, CardHeader, EmptyState, Field, Input, Select, Skeleton, Textarea } from "../components/ui";
 import { api, ApiError } from "../lib/api";
+import { resolveCertificateMode, type CertificateMode } from "../lib/certificateMode";
 import { copyText } from "../lib/clipboard";
 import { useT } from "../lib/i18n";
 import type { CoreView } from "../lib/types";
@@ -29,6 +31,9 @@ interface WizardField {
    *  submitted) only while every listed sibling holds an allowed value,
    *  e.g. the RAW/TCP camouflage facts only under header_type = http. */
   depends_on?: Record<string, string[]>;
+  /** UI-only controller (for example choosing between two cover sources);
+   * it is rendered and validated but never sent to the core translator. */
+  ui_only?: boolean;
 }
 /** f-wizarddepth: the field wall is grouped into panes (the same shape the
  *  upstream panels use): stream/transport depth, the security stack, what the
@@ -68,7 +73,12 @@ interface WizardProtocol {
 }
 interface WizardSchema { core_id: string; protocols: WizardProtocol[] }
 
-interface InboundRow { tag: string; protocol: string; listen?: string; port: number | string; [k: string]: unknown }
+interface InboundRow {
+  tag: string; protocol: string; listen?: string; port: number | string;
+  /** The unnormalized source object, retained for full native edits. */
+  original?: Record<string, unknown>;
+  [k: string]: unknown;
+}
 
 export default function Inbounds() {
   const t = useT();
@@ -101,7 +111,15 @@ export default function Inbounds() {
     if (!raw.data?.json) return [];
     try {
       const doc = JSON.parse(raw.data.json) as { inbounds?: InboundRow[] };
-      return Array.isArray(doc.inbounds) ? doc.inbounds : [];
+      // Studio exporters for sing-box use native ``type``/``listen_port``
+      // while xray and the service cores use ``protocol``/``port``.  Normalize
+      // only the view aliases; the original object is retained for editing.
+      return (Array.isArray(doc.inbounds) ? doc.inbounds : []).map((row) => ({
+        ...row,
+        protocol: String(row.protocol ?? row.type ?? ""),
+        port: (row.port ?? row.listen_port ?? 0) as number | string,
+        original: row,
+      }));
     } catch { return []; }
   }, [raw.data]);
 
@@ -182,11 +200,11 @@ export default function Inbounds() {
                       onClick={() => setWizard({ mode: "clone", row: ib })}>
                       <Copy size={13} />
                     </Button>
+                    <Button variant="ghost" size="icon" aria-label={t("remove {tag}", { tag: ib.tag })} onClick={() => setDeleteFor(ib)}>
+                      <Trash2 size={14} />
+                    </Button>
                   </>
                 )}
-                <Button variant="ghost" size="icon" aria-label={t("remove {tag}", { tag: ib.tag })} onClick={() => setDeleteFor(ib)}>
-                  <Trash2 size={14} />
-                </Button>
               </div>
             </Card>
           ))}
@@ -239,6 +257,22 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
   // default (tag auto-derived, listen fixed to 0.0.0.0, defaulted optional
   // fields hidden); Advanced shows everything a Marzban-style admin expects.
   const [advanced, setAdvanced] = useState(false);
+  // Native entries use the full Studio tree editor.  The protocol identity is
+  // locked by the editor/backend; every other native field remains editable.
+  const [rawEdit, setRawEdit] = useState(false);
+  const [nativeMode, setNativeMode] = useState<"tree" | "raw">("tree");
+  const [rawText, setRawText] = useState("");
+  const rawParse = useMemo<{ value: Record<string, unknown> | null; error: string }>(() => {
+    try {
+      const value = JSON.parse(rawText) as unknown;
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
+        return { value: null, error: "the inbound must be a JSON object" };
+      }
+      return { value: value as Record<string, unknown>, error: "" };
+    } catch (e) {
+      return { value: null, error: `invalid JSON: ${(e as Error).message}` };
+    }
+  }, [rawText]);
   const [proto, setProto] = useState<WizardProtocol | null>(null);
   const [transport, setTransport] = useState<WizardTransport | null>(null);
   const [security, setSecurity] = useState<WizardSecurity | null>(null);
@@ -261,11 +295,23 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
   //: TLS certificate source — stored (managed registry),
   // pasted PEM content, server-side file paths, or runtime self-signed
   // (auto; runtime-only, NEVER registered as a managed certificate).
-  const [certMode, setCertMode] = useState<"ref" | "paste" | "path" | "auto">("auto");
+  const [certModeState, setCertMode] = useState<CertificateMode>("auto");
 
   const schema = useQuery({
     queryKey: ["zagros", "wizard-schema", coreId],
-    queryFn: () => api.get<WizardSchema>(`/zagros/cores/${coreId}/wizard-schema`),
+    queryFn: async () => {
+      try {
+        return await api.get<WizardSchema>(`/zagros/cores/${coreId}/wizard-schema`);
+      } catch (e) {
+        // A core can expose a Studio document without a creation blueprint.
+        // Keep its existing inbounds editable through the preservation editor;
+        // creation remains unavailable until a real blueprint is published.
+        if (e instanceof ApiError && e.status === 404) {
+          return { core_id: coreId, protocols: [] } as WizardSchema;
+        }
+        throw e;
+      }
+    },
     retry: false, staleTime: 600000,
   });
   // item 10: managed certs for the Certificate section (pick existing OR paste)
@@ -297,11 +343,17 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
   const suggestPort = useQuery({
     queryKey: ["zagros", "suggest-port", coreId, proto?.id ?? "auto", dialogSeed],
     queryFn: () => api.get<{ port: number }>(`/zagros/cores/${coreId}/suggest-port`),
-    enabled: mode !== "edit" && !!coreId && !proto?.fixed_port,
+    enabled: mode !== "edit" && !!coreId && !proto?.fixed_port && proto?.id !== "webproxy",
     staleTime: Infinity, gcTime: 0, retry: false,
   });
   useEffect(() => {
     if (mode === "edit" || portTouchedRef.current) return;
+    // WEB defaults to Telegram's usual HTTPS/443, but unlike wire-standard
+    // fixed-port protocols this value remains editable.
+    if (proto?.id === "webproxy") {
+      setPort(proto.default_port);
+      return;
+    }
     if (suggestPort.data?.port) {
       setPort(suggestPort.data.port);
     } else if (suggestPort.isError) {
@@ -309,51 +361,194 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
       // random five-digit port (no host knowledge, never a static 443)
       setPort(10000 + Math.floor(Math.random() * 50000));
     }
-  }, [suggestPort.data, suggestPort.isError, mode]);
+  }, [suggestPort.data, suggestPort.isError, mode, proto?.id, proto?.default_port]);
 
   // sensible defaults once the blueprint lands / whenever an ancestor changes
   const effProto = proto ?? schema.data?.protocols[0] ?? null;
   const effTransport = transport ?? effProto?.transports[0] ?? null;
   const effSecurity = security ?? effTransport?.securities[0] ?? null;
+  // Keep the controlled select and its conditional fields on the same mode.
+  // In particular, WEB's default TLS cell can be reached without a pickSecurity
+  // click; `auto` is not an offered WEB option and must resolve to `ref` now,
+  // not only after the operator switches modes and back.
+  const certMode = resolveCertificateMode(effProto?.id, effSecurity?.id, certModeState);
 
-  // item 11 prefill (Edit/Clone): replay the existing document entry into the
-  // wizard EXACTLY — no field may reset without the operator touching it.
+  // Prefill flat wizard entries exactly. Native Xray/sing-box documents and
+  // legacy entries without a blueprint cell use the preservation editor below;
+  // they must never be sent back as a guessed protocol/transport/security.
   useEffect(() => {
     if (!initial || !schema.data) return;
-    const p = schema.data.protocols.find((x) => x.id === initial.protocol);
-    const tr = p?.transports.find((x) => x.id === String(initial.transport ?? ""));
-    const sec = tr?.securities.find((x) => x.id === String(initial.security ?? ""));
-    if (!p || !tr || !sec) {
-      setError(`inbound "${initial.tag}" was not wizard-authored (or its blueprint changed) — edit it in Advanced Mode`);
+    setError("");
+    setRawEdit(false);
+    // A dialog can be reused for a different row.  Never carry the previous
+    // row's certificate picker/reference into this prefill.
+    setCertRef("");
+    setCertMode("auto");
+
+    const stream = (initial.streamSettings && typeof initial.streamSettings === "object"
+      ? initial.streamSettings : {}) as Record<string, unknown>;
+    const transportObject = initial.transport && typeof initial.transport === "object"
+      ? initial.transport as Record<string, unknown> : {};
+    const tls = initial.tls && typeof initial.tls === "object"
+      ? initial.tls as Record<string, unknown> : {};
+    const initialProtocol = String(initial.protocol ?? initial.type ?? "");
+    const initialTransport = String(
+      (typeof initial.transport === "string" ? initial.transport : "") ||
+      String(transportObject.type ?? "") || String(stream.network ?? "") || "",
+    );
+    const initialSecurity = String(
+      (typeof initial.security === "string" ? initial.security : "") ||
+      String(stream.security ?? "") || (tls.enabled ? "tls" : "") || "",
+    );
+    const nativeShape = "streamSettings" in initial || "settings" in initial ||
+      (Boolean(initial.type) && ("listen_port" in initial || "port" in initial));
+    const p = schema.data.protocols.find((x) => x.id === initialProtocol);
+    let tr = p?.transports.find((x) => x.id === initialTransport);
+    let sec = tr?.securities.find((x) => x.id === initialSecurity);
+    // Service-core legacy rows often omit transport/security altogether. They
+    // are flat documents, so their known blueprint fields can still be shown;
+    // native nested documents always take the preservation path.
+    if (!nativeShape && p) {
+      tr = tr ?? p.transports[0] ?? undefined;
+      sec = sec ?? tr?.securities[0];
+    }
+    const canUseWizard = !nativeShape && Boolean(p && tr && sec);
+    const initialPort = Number(initial.port ?? initial.listen_port ?? 0);
+    const nextTag = mode === "clone" ? `${initial.tag}-copy` : String(initial.tag);
+
+    if (!canUseWizard) {
+      // Native/legacy entries have no safe flat wizard translation.  Edit and
+      // clone both use the complete preservation editor; cloning copies the
+      // nested credentials/settings instead of refusing or dropping them.
+      setRawEdit(true);
+      setNativeMode("tree");
+      const source = JSON.parse(JSON.stringify(initial.original ?? initial)) as Record<string, unknown>;
+      if (mode === "clone") source.tag = nextTag;
+      setRawText(JSON.stringify(source, null, 2));
+      const fallbackProtocol: WizardProtocol = p ?? {
+        id: initialProtocol || "unknown", label: initialProtocol || "Legacy inbound",
+        default_port: initialPort > 0 ? initialPort : 1, fixed_port: false,
+        transports: [],
+      };
+      const fallbackTransport: WizardTransport = tr ?? {
+        id: initialTransport || "raw", label: initialTransport || "Existing transport",
+        securities: [],
+      };
+      const fallbackSecurity: WizardSecurity = {
+        id: sec?.id ?? initialSecurity ?? "none",
+        label: sec?.label ?? initialSecurity ?? "Existing security",
+        fields: [],
+      };
+      setProto(fallbackProtocol);
+      setTransport(fallbackTransport);
+      setSecurity(fallbackSecurity);
+      setTag(nextTag);
+      setListen(typeof initial.listen === "string" ? initial.listen : "");
+      setPort(initialPort > 0 ? initialPort : fallbackProtocol.default_port);
+      // A clone gets a fresh host-aware suggestion just like a flat clone;
+      // an edit keeps its real port and never enters suggestion mode.
+      portTouchedRef.current = mode !== "clone" || Boolean(fallbackProtocol.fixed_port);
+      setFields({});
+      setTouched(new Set());
+      setStep(3);
       return;
     }
+
+    if (!p || !tr || !sec) return; // narrowed by canUseWizard above
     setProto(p); setTransport(tr); setSecurity(sec);
-    setTag(mode === "clone" ? `${initial.tag}-copy` : String(initial.tag));
+    setTag(nextTag);
     if (typeof initial.listen === "string" && initial.listen) setListen(initial.listen);
     // Edit keeps the inbound's real port verbatim. Clone deliberately gets a
     // FRESH suggested port — cloning the port too would bind two listeners
-    // to one socket; everything else is carried over, so re-typing the old
-    // port is one keystroke if that is really intended.
+    // to one socket.
     if (mode === "edit") {
-      const portNum = p.fixed_port ? p.default_port : Number(initial.port);
+      const portNum = p.fixed_port
+        ? p.default_port
+        : Number(initial.port ?? initial.listen_port ?? p.default_port);
       if (portNum > 0) { setPort(portNum); portTouchedRef.current = !p.fixed_port; }
     } else if (p.fixed_port) {
       setPort(p.default_port); portTouchedRef.current = false;
     }
-    // certificate path mode restores cleanly (paths are not secrets); pasted
-    // PEM content still never round-trips.
-    if (initial.certificate_path && initial.certificate_key_path) setCertMode("path");
+    // Restore the certificate source as well as its non-secret fields.  A
+    // managed WEB reference must remain a reference (and is re-resolved by
+    // the API on save), while a pasted pair must remain editable instead of
+    // falling into the invalid `auto` state.  Path mode has always been safe
+    // to restore because it contains paths, not key material.
+    const initialCertRef = String(initial.certificate_ref ?? "").trim();
+    const hasCertificatePaths = Boolean(initial.certificate_path && initial.certificate_key_path);
+    const hasPastedCertificate = Boolean(initial.certificate && initial.certificate_key);
+    const restorePastedPem = hasPastedCertificate && !initialCertRef && !hasCertificatePaths;
+    if (initialCertRef) {
+      setCertMode("ref");
+      setCertRef(initialCertRef);
+    } else if (hasCertificatePaths) {
+      setCertMode("path");
+    } else if (hasPastedCertificate) {
+      setCertMode("paste");
+    }
+
     const known = new Set(sec.fields.map((f) => f.key));
     const restored: Record<string, string | string[]> = {};
     for (const [k, v] of Object.entries(initial)) {
       if (!known.has(k) || v === undefined || v === null) continue;
-      if (k === "certificate" || k === "certificate_key") continue; // secrets never round-trip
+      if ((k === "certificate" || k === "certificate_key") && !restorePastedPem) continue;
       restored[k] = Array.isArray(v) ? (v as unknown[]).map(String) : String(v);
     }
+    // Older WEB rows predate the cover_source controller.  Infer it from the
+    // one concrete source they actually contain; otherwise an upstream-only
+    // row is incorrectly shown as directory mode and its upstream is hidden.
+    const explicitCoverSource = String(initial.cover_source ?? "").trim();
+    const inferredCoverSource = explicitCoverSource === "directory" || explicitCoverSource === "upstream"
+      ? explicitCoverSource
+      : initial.cover_upstream && !initial.cover_dir ? "upstream"
+        : initial.cover_dir && !initial.cover_upstream ? "directory" : "";
+    if (inferredCoverSource) restored.cover_source = inferredCoverSource;
     setFields(restored);
     setStep(3); // review-first for edits
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initial, schema.data]);
+  }, [initial, schema.data, mode]);
+
+  // Keep the common listener controls synchronized with the full native
+  // editor.  Invalid JSON simply leaves the previous valid controls in place;
+  // rawParse/rawEditError remains the authoritative submission gate.
+  const updateRawText = (nextText: string) => {
+    setRawText(nextText);
+    try {
+      const parsed = JSON.parse(nextText) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      const value = parsed as Record<string, unknown>;
+      if (typeof value.tag === "string") setTag(value.tag);
+      if ("listen" in value) {
+        if (typeof value.listen === "string") setListen(value.listen);
+        else if (value.listen === null) setListen("");
+      }
+      const rawPort = value.port ?? value.listen_port;
+      if (rawPort !== undefined) {
+        const nextPort = Number(rawPort);
+        if (Number.isFinite(nextPort)) {
+          if (nextPort !== Number(port)) portTouchedRef.current = true;
+          setPort(nextPort);
+        }
+      }
+    } catch { /* the raw parser displays the JSON error */ }
+  };
+
+  // A clone's suggested port must also appear in the native document shown in
+  // the tree/raw editor.  Once the operator edits the port, never overwrite it.
+  useEffect(() => {
+    if (mode !== "clone" || !rawEdit || portTouchedRef.current) return;
+    setRawText((current) => {
+      try {
+        const value = JSON.parse(current) as Record<string, unknown>;
+        if (!value || typeof value !== "object" || Array.isArray(value)) return current;
+        const portKey = "listen_port" in value && !("port" in value) ? "listen_port" : "port";
+        if (Number(value[portKey] ?? value.port ?? value.listen_port) === Number(port)) return current;
+        const next = { ...value, [portKey]: Number(port) };
+        if (portKey === "listen_port") delete next.port;
+        return JSON.stringify(next, null, 2);
+      } catch { return current; }
+    });
+  }, [mode, rawEdit, port]);
 
   // certificate material keys — included in the spec ONLY for the active
   // cert mode, so a stale field from another mode can never leak into the
@@ -364,9 +559,9 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
     if (p.availability && p.availability !== "supported") return;
     setProto(p); setTransport(null); setSecurity(null); setFields({}); setTouched(new Set());
     setCertRef(""); setCertMode("auto");
-    if (p.fixed_port) {
-      // L2TP/IPsec and raw L2TP have wire-standard ports. Showing a random
-      // editable value made Studio promise a listener SoftEther cannot bind.
+    if (p.fixed_port || p.id === "webproxy") {
+      // Wire-standard ports stay fixed; WEB keeps 443 as its default while
+      // still allowing the operator to override it below.
       setPort(p.default_port); portTouchedRef.current = false;
     } else if (!portTouchedRef.current) {
       setPort(""); // the protocol-keyed suggestion query supplies a fresh port
@@ -376,7 +571,11 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
   const pickSecurity = (next: WizardSecurity) => {
     setSecurity(next);
     setCertRef("");
-    setCertMode("auto");
+    // Telegram WEB direct HTTPS cannot use Zagros's runtime self-signed
+    // certificate: clients require a browser-trusted hostname pair.  Start
+    // with the managed-certificate picker rather than offering a mode the
+    // server will reject.
+    setCertMode(next.id === "tls" && effProto?.id === "webproxy" ? "ref" : "auto");
     // TLS → None/REALITY must remove stale certificate material from local
     // state as well as from the payload. Switching back to TLS starts with a
     // clean certificate decision instead of resurrecting an old private key.
@@ -407,12 +606,38 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
 
   const spec = useMemo(() => {
     if (!effProto || !effTransport || !effSecurity) return null;
+    if (rawEdit) {
+      if (!rawParse.value || rawParse.error) return null;
+      const source = rawParse.value;
+      const originalProtocol = String(initial?.protocol ?? initial?.type ?? effProto.id);
+      const sourceTag = tag.trim() || `${effProto.id}-${port || "auto"}`;
+      const sourceListen = listen ? listen : null;
+      const sourcePort = Number(port);
+      // The common controls are synchronized by updateRawText.  Write them
+      // back into the native object so the preview and PUT contain exactly
+      // the same entry, including sing-box's listen_port alias rules.
+      const raw: Record<string, unknown> = { ...source, tag: sourceTag };
+      if ("listen" in source || sourceListen !== null) raw.listen = sourceListen;
+      const portKey = "listen_port" in source && !("port" in source) ? "listen_port" : "port";
+      raw[portKey] = sourcePort;
+      if (portKey === "listen_port") delete raw.port;
+      return {
+        tag: sourceTag,
+        protocol: originalProtocol,
+        listen: sourceListen,
+        port: sourcePort,
+        settings: {},
+        // Full native replacement is intentional.  The service validates
+        // that protocol/type stayed identical before materializing it.
+        raw,
+      };
+    }
     const settings: Record<string, unknown> = {
       transport: effTransport.id,
       security: effSecurity.id,
     };
     for (const f of effSecurity.fields) {
-      if (!depsMet(f)) continue;
+      if (!depsMet(f) || f.ui_only) continue;
       // The displayed schema default is part of the submitted spec. The old
       // code rendered defaults in the input but skipped them in the payload;
       // generated required values (notably SoftEther's L2TP PSK) therefore
@@ -438,7 +663,7 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
       port: Number(port),
       settings,
     };
-  }, [effProto, effTransport, effSecurity, tag, listen, port, fields, certRef, certMode]);
+  }, [effProto, effTransport, effSecurity, tag, listen, port, fields, certRef, certMode, rawEdit, rawParse, initial]);
 
   // item 6 Validation: schema-driven, per-field, BEFORE the server round
   // (required fields, int parse, port range, tag uniqueness); honesty rule —
@@ -469,17 +694,23 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
   // certificate-mode completeness gates (item 6): a chosen source must be
   // FULLY specified — an empty "stored" pick or a half path/paste pair must
   // never silently degrade into an unintended self-signed default.
-  const tlsCertInvalid = effSecurity?.id === "tls" && (
+  const tlsCertInvalid = !rawEdit && effSecurity?.id === "tls" && (
+    (effProto?.id === "webproxy" && certMode === "auto") ||
     (certMode === "ref" && !certRef) ||
     (certMode === "path" && (!String(fields.certificate_path ?? "").trim() ||
                              !String(fields.certificate_key_path ?? "").trim())) ||
-    (certMode === "paste" && (!String(fields.certificate ?? "").trim() !==
+    (certMode === "paste" && (!String(fields.certificate ?? "").trim() ||
                               !String(fields.certificate_key ?? "").trim()))
   );
 
   const preview = useQuery({
-    queryKey: ["zagros", "wizard-preview", coreId, specKey, certMode, certRef],
-    queryFn: () => api.post<WizardPreviewResult>(`/zagros/studio/${coreId}/wizard/preview`, spec),
+    queryKey: ["zagros", "wizard-preview", coreId, mode, initial?.tag, rawEdit, specKey, certMode, certRef],
+    queryFn: () => {
+      const path = mode === "edit" && initial
+        ? `/zagros/studio/${coreId}/wizard/preview/${encodeURIComponent(String(initial.tag))}`
+        : `/zagros/studio/${coreId}/wizard/preview`;
+      return api.post<WizardPreviewResult>(path, spec);
+    },
     enabled: !!spec && step === 3 && missingRequired.length === 0 && !tlsCertInvalid,
     retry: false,
   });
@@ -526,6 +757,15 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
 
   const stepNames = ["choose protocol", "transport", "security", "details & review"];
   const formInvalid = missingRequired.length > 0 || Object.keys(fieldErrors).length > 0;
+  const effectivePort = spec ? Number(spec.port) : Number(port);
+  const portInvalid = !Number.isInteger(effectivePort) || effectivePort < 1 || effectivePort > 65535;
+  const rawEditError = rawEdit ? rawParse.error : "";
+  const rawProtocolMismatch = rawEdit && !!rawParse.value && (
+    (rawParse.value.protocol !== undefined
+      && String(rawParse.value.protocol) !== String(initial?.protocol ?? ""))
+    || (rawParse.value.type !== undefined
+      && String(rawParse.value.type) !== String(initial?.type ?? initial?.protocol ?? ""))
+  );
   // Edit keeps its own tag (replace-in-place); Create/Clone need a fresh one
   const tagClash = mode === "edit"
     ? existingTags.includes(spec?.tag ?? "") && spec?.tag !== initial?.tag
@@ -534,7 +774,8 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
     step === 0 ? !effProto
     : step === 1 ? !effTransport
     : step === 2 ? !effSecurity
-    : !spec || !port || port < 1 || port > 65535 || tagClash || formInvalid || !!tlsCertInvalid;
+    : !spec || !!rawEditError || rawProtocolMismatch || portInvalid
+      || tagClash || formInvalid || !!tlsCertInvalid;
 
   const renderChoice = (
     <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
@@ -572,7 +813,7 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
       title={<span className="inline-flex items-center gap-2"><Wand2 size={16} className="text-brand" /> {mode === "edit" ? "edit inbound" : mode === "clone" ? "clone inbound" : "inbound wizard"} — {coreId}</span>}
       subtitle={`step ${step + 1} of 4 — ${stepNames[step]}${advanced ? "" : " · simple"}`}
       headerActions={
-        <div className="flex items-center gap-1.5">
+        rawEdit ? <span className="rounded-lg bg-brand-soft px-2 py-1 text-[11px] text-brand">full settings editable · protocol locked</span> : <div className="flex items-center gap-1.5">
           {/* the «import from URL» path is gone — the
               wizard is authored from the blueprint alone (the endpoint and
               its module were removed server-side too). */}
@@ -589,7 +830,7 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
       }
       footer={
         <>
-          {step > 0 && <Button variant="ghost" onClick={() => setStep(step - 1)}><ChevronLeft size={14} /> back</Button>}
+          {step > 0 && !rawEdit && <Button variant="ghost" onClick={() => setStep(step - 1)}><ChevronLeft size={14} /> back</Button>}
           <Button variant="ghost" onClick={onClose}>{t("common.cancel")}</Button>
           {step < 3
             ? <Button onClick={() => setStep(step + 1)} disabled={invalid}>continue</Button>
@@ -615,23 +856,78 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
           <Button variant="ghost" size="sm" onClick={() => schema.refetch()}>retry</Button>
         </div>
       )}
-      {schema.data && step < 3 && renderChoice}
+      {schema.data && schema.data.protocols.length === 0 && !rawEdit && (
+        <p className="rounded-xl border border-border bg-surface-2 px-3 py-2 text-[11.5px] text-content-2">
+          Visual creation is not available for this core. Existing inbounds can still be edited with the full native settings editor.
+        </p>
+      )}
+      {schema.data && !rawEdit && step < 3 && renderChoice}
+      {schema.data && rawEdit && step === 3 && (
+        <p className="rounded-xl border border-border bg-surface-2 px-3 py-2 text-[11.5px] leading-5 text-content-2">
+          Native/legacy inbound: edit every field except the protocol identity. Nested settings, transports, headers, and listener fields are included; validation runs before apply.
+        </p>
+      )}
+      {rawEdit && rawEditError && (
+        <p role="alert" className="rounded-xl border border-danger/30 bg-danger-soft px-3 py-2 text-[11.5px] text-danger">{rawEditError}</p>
+      )}
       {schema.data && step === 3 && spec && (
         <div className="space-y-4">
-          {effProto?.security_class === "legacy_insecure" && (
+          {!rawEdit && effProto?.security_class === "legacy_insecure" && (
             <div className="rounded-xl border border-danger/40 bg-danger-soft p-3 text-xs text-danger">
               <p className="font-semibold">{t("Legacy / Insecure")}</p>
               <p className="mt-1">{t("PPTP has known cryptographic weaknesses. Both risk acceptance and Internet-exposure confirmation are required and validated again by the backend.")}</p>
             </div>
           )}
-          <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-content-2">
+          {!rawEdit && <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-content-2">
             {[effProto?.label, effTransport?.label, effSecurity?.label].filter(Boolean).map((x, i, arr) => (
               <span key={String(x)} className="inline-flex items-center gap-1.5">
                 <span className="rounded-lg bg-brand-soft px-2 py-0.5 font-medium text-brand">{x}</span>
                 {i < arr.length - 1 && <span className="text-content-3">→</span>}
               </span>
             ))}
-          </div>
+          </div>}
+          {rawEdit ? (() => {
+            const source = rawParse.value ?? {};
+            const locked: Record<string, unknown> = {};
+            if ("protocol" in source) locked.protocol = source.protocol;
+            if ("type" in source) locked.type = source.type;
+            const editable = Object.fromEntries(
+              Object.entries(source).filter(([key]) => key !== "protocol" && key !== "type"),
+            );
+            return (
+              <div className="space-y-2" data-native-editor>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[11.5px] leading-5 text-content-2">
+                    Protocol <code className="font-mono" dir="ltr">{String(source.protocol ?? source.type ?? initial?.protocol ?? "")}</code> is locked. Edit every other native field; preview and apply validate the complete document.
+                  </p>
+                  <Select value={nativeMode} aria-label="native editor mode"
+                    onChange={(e) => setNativeMode(e.target.value as "tree" | "raw")}
+                    className="h-8 w-32 text-[11px]">
+                    <option value="tree">visual tree</option>
+                    <option value="raw">raw JSON</option>
+                  </Select>
+                </div>
+                {rawProtocolMismatch && (
+                  <p role="alert" className="rounded-lg bg-danger-soft px-3 py-2 text-[11.5px] text-danger">The protocol identity cannot be changed.</p>
+                )}
+                {nativeMode === "raw" ? (
+                  <Textarea value={rawText} dir="ltr" rows={18}
+                    className="max-h-[55vh] min-h-64 resize-y font-mono text-[11px] leading-5"
+                    onChange={(e) => updateRawText(e.target.value)}
+                    aria-label="native inbound JSON" />
+                ) : (
+                  <div className="max-h-[55vh] overflow-auto rounded-xl border border-border bg-surface p-2">
+                    <JsonTree document={editable as never} onChange={(next) => {
+                      const nextObject = next as Record<string, unknown>;
+                      const safeNext = nextObject && typeof nextObject === "object" && !Array.isArray(nextObject)
+                        ? nextObject : {};
+                      updateRawText(JSON.stringify({ ...locked, ...safeNext }, null, 2));
+                    }} />
+                  </div>
+                )}
+              </div>
+            );
+          })() : (
           <div className="grid gap-4 sm:grid-cols-3">
             <Field label="tag" hint={tagClash ? "this tag already exists" : mode === "edit" ? "unchanged tag = replace in place" : "unique on this core"}>
                 <Input value={tag} placeholder={spec.tag} onChange={(e) => setTag(e.target.value)} dir="ltr" invalid={tagClash} />
@@ -646,13 +942,15 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
             )}
             <Field label="port" required
               hint={
-                effProto?.fixed_port
-                  ? "fixed by the protocol/SoftEther engine — not configurable"
-                  : !port || port < 1 || port > 65535
-                    ? "1–65535"
-                    : mode !== "edit" && !portTouchedRef.current
-                      ? "random suggestion (host-collision-checked) — clear or type your own"
-                      : undefined
+                effProto?.id === "webproxy"
+                  ? "443 is the default for Telegram WEB; you can edit it for a custom/CDN deployment (stock clients may require 443)"
+                  : effProto?.fixed_port
+                    ? "fixed by the protocol/engine — not configurable"
+                    : !port || port < 1 || port > 65535
+                      ? "1–65535"
+                      : mode !== "edit" && !portTouchedRef.current
+                        ? "random suggestion (host-collision-checked) — clear or type your own"
+                        : undefined
               }>
               <Input type="number" min={1} max={65535}
                 value={port === "" ? "" : port}
@@ -666,6 +964,7 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
                 invalid={!port || port < 1 || port > 65535} />
             </Field>
           </div>
+          )}
           {/* items 8+10 +: schema-driven GROUPS instead of a
              flat field wall — General / Transport / Headers / TLS / REALITY /
              Certificate / Advanced. A protocol renders only the groups its
@@ -674,13 +973,13 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
           {/* the trusted-XFF fact is transport-bound in xray: warn where the
               header would be accepted and then ignored (the backend refuses to
               save it there, this is the reason shown before the round-trip) */}
-          {effSecurity && Boolean(fields.sockopt_trusted_xff) && effTransport
+          {!rawEdit && effSecurity && Boolean(fields.sockopt_trusted_xff) && effTransport
             && !XFF_TRANSPORTS.has(effTransport.id) && (
             <p role="alert" className="rounded-xl bg-warn-soft px-3 py-2 text-[11.5px] leading-5 text-warn">
               {t("wizard.xffWarn")}
             </p>
           )}
-          {effSecurity && (
+          {!rawEdit && effSecurity && (
             <div className="flex flex-wrap gap-1 rounded-xl border border-border p-1"
               role="tablist" aria-label={t("wizard sections")}>
               {WIZARD_PANES.map((pane) => {
@@ -702,7 +1001,7 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
               })}
             </div>
           )}
-          {effSecurity && WIZARD_TAB_SECTIONS.map((sec) => {
+          {!rawEdit && effSecurity && WIZARD_TAB_SECTIONS.map((sec) => {
             if (!(WIZARD_PANE_SECTIONS[tab] as readonly string[]).includes(sec)) return null;
             const groupFields = effSecurity.fields.filter((f) => {
               if ((f.section ?? "advanced") !== sec || !fieldVisible(f)) return false;
@@ -735,7 +1034,9 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
                   hint={t("exactly ONE source is applied — stored pairs and paths are validated (PEM + match + expiry) server-side")}>
                   <Select value={certMode}
                     onChange={(e) => setCertMode(e.target.value as "ref" | "paste" | "path" | "auto")}>
-                    <option value="auto">{t("auto-generate (self-signed, runtime-only — not added to Certificates)")}</option>
+                    {effProto?.id !== "webproxy" && (
+                      <option value="auto">{t("auto-generate (self-signed, runtime-only — not added to Certificates)")}</option>
+                    )}
                     <option value="ref">{t("stored certificate (from the Certificates registry)")}</option>
                     <option value="paste">{t("paste PEM content")}</option>
                     <option value="path">{t("file paths on this server")}</option>
@@ -866,10 +1167,12 @@ function WizardDialog({ coreId, existingTags, mode = "create", initial, onClose,
           <div className="rounded-xl bg-surface-2 p-3.5 text-[12px] text-content-2">
             <p className="mb-1 flex items-center gap-1.5 font-medium"><Eye size={13} className="text-brand" /> summary</p>
             <p>
-              <b>{effProto?.label}</b> over <b>{effTransport?.label}</b> with <b>{effSecurity?.label}</b> — inbound{" "}
-              <code className="font-mono text-[11px]" dir="ltr">{spec.tag}</code> on{" "}
-              <code className="font-mono text-[11px]" dir="ltr">{listen}:{port}</code> will be validated against the{" "}
-              <b>{coreId}</b>{t("schema and materialized into its configuration. New users need it granted in their core access.")}</p>
+              {rawEdit ? <>Inbound <code className="font-mono text-[11px]" dir="ltr">{spec.tag}</code> on <code className="font-mono text-[11px]" dir="ltr">{spec.listen}:{spec.port}</code>; all native fields except the locked protocol will be validated and saved.</> : <>
+                <b>{effProto?.label}</b> over <b>{effTransport?.label}</b> with <b>{effSecurity?.label}</b> — inbound{" "}
+                <code className="font-mono text-[11px]" dir="ltr">{spec.tag}</code> on{" "}
+                <code className="font-mono text-[11px]" dir="ltr">{listen}:{port}</code> will be validated against the{" "}
+                <b>{coreId}</b>{t("schema and materialized into its configuration. New users need it granted in their core access.")}
+              </>}</p>
           </div>
           {/* item 6 Preview — authoritative server-side verdict on the EXACT
               patch create would apply; the button stays enabled until the

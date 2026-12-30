@@ -5,6 +5,7 @@ from random import choice
 from app.utils.helpers import UUIDEncoder
 from jinja2.exceptions import TemplateNotFound
 
+from app.cores.shadowsocks import ss2022_inbound_credentials
 from app.subscription.funcs import get_grpc_gun
 from app.templates import render_template
 from config import (
@@ -330,7 +331,11 @@ class SingBoxConfiguration(str):
             outbound['password'] = settings['password']
 
         elif inbound['protocol'] == 'shadowsocks':
-            outbound['password'] = settings['password']
-            outbound['method'] = settings['method']
+            try:
+                method, password = ss2022_inbound_credentials(inbound, settings)
+            except ValueError as exc:
+                raise ValueError(f"Shadowsocks inbound '{inbound.get('tag')}': {exc}") from exc
+            outbound['password'] = password
+            outbound['method'] = method
 
         self.add_outbound(outbound)

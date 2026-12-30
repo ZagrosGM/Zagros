@@ -17,6 +17,11 @@ import subprocess
 from typing import Any, Protocol, runtime_checkable
 
 from app.cores.exceptions import CoreError
+from app.cores.shadowsocks import (
+    ensure_ss2022_multi_user,
+    is_ss2022_method,
+    ss2022_user_client,
+)
 from app.cores.types import CoreMetrics
 
 
@@ -221,7 +226,38 @@ class LegacyXrayBackend:
 
     def add_user(self, tag: str, protocol: str, email: str, settings: dict[str, Any]) -> None:
         mod = self._x()
-        account = self._account_model(protocol)(email=email, **settings)
+        settings = dict(settings)
+        inbound = mod.config.inbounds_by_tag.get(tag, {}) or {}
+        native = mod.config.get_inbound(tag) if callable(getattr(mod.config, "get_inbound", None)) else None
+        native_settings = (native or {}).get("settings") or {}
+        listener_method = str(
+            inbound.get("method") or native_settings.get("method") or ""
+        ).strip().lower()
+        server_key = (
+            inbound.get("password") or inbound.get("key")
+            or native_settings.get("password") or native_settings.get("key")
+            or settings.get("ipsk")
+        )
+        if protocol == "shadowsocks" and is_ss2022_method(listener_method):
+            if not server_key:
+                raise CoreError(f"SS-2022 inbound '{tag}' has no server iPSK")
+            try:
+                normalized = ss2022_user_client(settings, listener_method, server_key)
+            except ValueError as exc:
+                raise CoreError(str(exc)) from exc
+            from xray_api.types.account import Shadowsocks2022Account
+
+            account = Shadowsocks2022Account(
+                email=email, key=normalized["password"], method=listener_method
+            )
+        else:
+            if protocol == "shadowsocks" and is_ss2022_method(settings.get("method")):
+                if not listener_method:
+                    raise CoreError(
+                        f"SS-2022 user '{email}' needs an SS-2022 listener"
+                    )
+                settings["method"] = listener_method
+            account = self._account_model(protocol)(email=email, **settings)
         try:
             mod.api.add_inbound_user(tag=tag, user=account, timeout=30)
         except (mod.exc.EmailExistsError, mod.exc.ConnectionError):
@@ -341,6 +377,22 @@ class LegacyXrayBackend:
         from app.xray.config import XRayConfig
 
         mod = self._x()
+        # Normalize the boot-seed document as well as the validator's copy.
+        # Otherwise an empty explicit SS-2022 list gets a random bootstrap
+        # account only in memory; the next process start would generate a
+        # different one from the original file.
+        document = deepcopy(document)
+        if not isinstance(document, dict):
+            raise CoreError("xray studio document must be a JSON object")
+        for inbound in document.get("inbounds") or []:
+            if not isinstance(inbound, dict) or inbound.get("protocol") != "shadowsocks":
+                continue
+            try:
+                ensure_ss2022_multi_user(inbound)
+            except ValueError as exc:
+                raise CoreError(
+                    f"SS-2022 inbound '{inbound.get('tag')}': {exc}"
+                ) from exc
         try:
             candidate = XRayConfig(
                 deepcopy(document),

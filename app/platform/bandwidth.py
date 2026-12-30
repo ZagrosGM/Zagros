@@ -817,14 +817,21 @@ class BandwidthLimiter:
             enabled = (bool(row["enabled"])
                        and str(owner.status) == "active"
                        and key not in suspended)
-            accounts.append(UserAccount(
+            account = UserAccount(
                 user_id=user_id,
                 username=str(owner.username),
                 account_id=str(row["account_id"]),
                 protocol=str(row["protocol"]),
                 enabled=enabled,
                 settings=dict(row.get("settings") or {}),
-            ))
+            )
+            from app.cores.drivers.mtproto.mtg_backend import is_web_protocol
+
+            if is_web_protocol(account.protocol) or is_web_protocol(
+                    account.settings.get("protocol") or account.settings.get("type")):
+                from app.platform.provisioning import _apply_mtproto_web_policy
+                _apply_mtproto_web_policy(owner, account)
+            accounts.append(account)
         return accounts
 
     def _write_fail_closed_keys(self, keys: set[tuple[str, str]]) -> None:

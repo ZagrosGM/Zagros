@@ -32,6 +32,11 @@ from app.cores.base import BaseCoreDriver
 from app.cores.exceptions import CoreError
 from app.cores.stats import DeltaTracker
 from app.cores.outbounds.model import Outbound, OutboundKind, TranslatedOutbound, UnsupportedOutbound
+from app.cores.shadowsocks import (
+    SINGBOX_SS_ACCOUNT_METHODS,
+    SINGBOX_SS_NATIVE_INBOUND_METHODS,
+    ss_outbound_methods,
+)
 from app.cores.routing.model import (
     RouteContext,
     RoutingRule,
@@ -259,7 +264,9 @@ class SingBoxDriver(BaseCoreDriver):
         inbounds: list[dict[str, Any]] = []
         for protocol in sorted(_DERIVED_PROTOCOLS):
             users = [
-                self._user_entry(a)
+                self._user_entry_for_inbound(a, {
+                    "method": self.settings.get("ss_method"),
+                })
                 for a in self._accounts.values()
                 if a.protocol == protocol and a.enabled
             ]
@@ -319,15 +326,63 @@ class SingBoxDriver(BaseCoreDriver):
         return self.render_config()
 
     async def apply_studio_document(self, document: dict[str, Any]) -> None:
-        """Adopt the studio document: inbounds materialize on the binary
-        (translation is STRICT — an unmappable key fails loudly instead of
-        being silently dropped); restart only when running."""
-        self._studio_doc = copy.deepcopy(document)
-        rendered = self.render_config()
-        await asyncio.to_thread(self._backend.apply_config, rendered)
-        if await asyncio.to_thread(self._backend.is_running):
-            await asyncio.to_thread(self._backend.restart)
-            await self._wait_listeners(rendered)
+        """Adopt a studio document without leaking a failed candidate.
+
+        Translation/rendering is strict, but it can also mutate the driver's
+        link metadata and self-signed-tag set.  Keep a snapshot of all of that
+        state and restore it on every failure.  If the candidate was written
+        and a subsequent restart/readiness check fails, restore the previous
+        rendered configuration as well; otherwise the panel would remember
+        one document while the core had another on disk.
+        """
+        previous_doc = copy.deepcopy(self._studio_doc)
+        previous_meta = copy.deepcopy(self._studio_link_meta)
+        previous_tags = set(self._self_signed_tags)
+
+        def restore() -> None:
+            self._studio_doc = previous_doc
+            self._studio_link_meta = previous_meta
+            self._self_signed_tags = previous_tags
+
+        try:
+            # Capture the known-good desired state before switching the
+            # renderer to the candidate.  This is also the rollback payload
+            # if a later process operation fails.
+            previous_rendered = copy.deepcopy(self.render_config())
+            was_running = await asyncio.to_thread(self._backend.is_running)
+            self._studio_doc = copy.deepcopy(document)
+            rendered = self.render_config()
+            applied = False
+            try:
+                await asyncio.to_thread(self._backend.apply_config, rendered)
+                applied = True
+                if was_running:
+                    await asyncio.to_thread(self._backend.restart)
+                    await self._wait_listeners(rendered)
+            except Exception as exc:
+                restore()
+                rollback_errors: list[str] = []
+                if applied:
+                    try:
+                        await asyncio.to_thread(
+                            self._backend.apply_config, previous_rendered)
+                        if was_running:
+                            await asyncio.to_thread(self._backend.restart)
+                            await self._wait_listeners(previous_rendered)
+                    except Exception as rollback_exc:  # noqa: BLE001
+                        rollback_errors.append(str(rollback_exc))
+                if rollback_errors:
+                    raise CoreError(
+                        f"{exc}; rollback to the previous sing-box configuration "
+                        f"also failed: {'; '.join(rollback_errors)}"
+                    ) from exc
+                raise
+        except Exception:
+            # The inner handler normally restores already.  This covers
+            # failures while capturing/rendering either document and makes
+            # the recovery contract hold for every exit path.
+            restore()
+            raise
 
     async def _wait_listeners(self, rendered: dict[str, Any]) -> None:
         """Gate RUNNING on public listeners and configured control planes.
@@ -366,6 +421,9 @@ class SingBoxDriver(BaseCoreDriver):
         merged: list[dict[str, Any]] = []
         self._studio_link_meta = {}
         for raw in self._studio_doc["inbounds"]:
+            native_shape = bool(
+                raw.get("type") and ("listen_port" in raw or "port" in raw)
+            )
             ib = self._studio_entry_to_native(raw)
             tag = str(ib.get("tag") or "")
             if tag.startswith("zg-chain-"):
@@ -382,7 +440,7 @@ class SingBoxDriver(BaseCoreDriver):
             ptype = ib.get("type")
             if ptype in _PROTOCOLS:
                 users = [
-                    self._user_entry(a)
+                    self._user_entry_for_inbound(a, ib)
                     for a in self._accounts.values()
                     if a.protocol == ptype and a.enabled
                     and self._account_selects(a, tag)
@@ -417,9 +475,18 @@ class SingBoxDriver(BaseCoreDriver):
                         else:
                             ib.pop("users", None)
                         merged.append(ib)
-                # Other account protocols retain the conservative no-user
-                # drop because older sing-box versions reject some empty
-                # listener shapes.
+                elif native_shape:
+                    # A native document is the operator's source of truth.
+                    # In particular, do not silently delete a Shadowsocks or
+                    # other account listener merely because no panel grant
+                    # exists yet.  Keep its native password/users bootstrap;
+                    # the real binary's validation remains the final gate.
+                    if bootstrap:
+                        ib["users"] = bootstrap
+                    merged.append(ib)
+                # Flat wizard entries without any account/bootstrap retain
+                # the conservative no-user drop used by older sing-box
+                # versions.  Native entries never take that path.
             else:
                 merged.append(ib)
         for (protocol, port), _ep in sorted(self._chain_listeners.items()):
@@ -457,20 +524,22 @@ class SingBoxDriver(BaseCoreDriver):
         "2022-blake3-aes-128-gcm": 16,
         "2022-blake3-aes-256-gcm": 32,
     }
-    #: methods the binary actually serves (verified per method against 1.12.4;
-    #: 2022-blake3-chacha20-poly1305 is Xray-only and rejected here).
-    _SS_SUPPORTED_METHODS: ClassVar[frozenset[str]] = frozenset({
-        "aes-128-gcm", "aes-192-gcm", "aes-256-gcm",
-        "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305",
-        "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm",
-    })
+    #: methods the panel's multi-user account/listener path serves.  Keep this
+    #: separate from native single-user inbounds and from outbound clients;
+    #: sing-box 1.12.4 accepts different method sets for those constructs.
+    _SS_SUPPORTED_METHODS: ClassVar[frozenset[str]] = SINGBOX_SS_ACCOUNT_METHODS
 
-    def _ss_checked_method(self, method: str) -> str:
-        if method not in self._SS_SUPPORTED_METHODS:
+    def _ss_checked_method(self, method: str, *, mode: str = "account") -> str:
+        if mode == "outbound":
+            supported = ss_outbound_methods("sing-box")
+        elif mode == "native":
+            supported = SINGBOX_SS_NATIVE_INBOUND_METHODS
+        else:
+            supported = self._SS_SUPPORTED_METHODS
+        if method not in supported:
             raise CoreError(
-                f"sing-box does not implement shadowsocks method '{method}' "
-                f"(verified against the real binary) — supported: "
-                f"{sorted(self._SS_SUPPORTED_METHODS)}."
+                f"sing-box does not implement shadowsocks {mode} method '{method}' "
+                f"(verified against the real binary) — supported: {sorted(supported)}."
             )
         return method
 
@@ -501,11 +570,16 @@ class SingBoxDriver(BaseCoreDriver):
             fh.write(psk + "\n")
         return psk
 
-    def _normalize_account(self, account: UserAccount) -> UserAccount:
-        """Derive engine-mandated credential material ONCE at the ingest
-        boundary (create/update/sync), so render paths never re-mint and
-        every consumer — listener, share link, delivery — sees the same
-        values. UserAccount is frozen; normalization returns a NEW object.
+    def _normalize_account(
+        self, account: UserAccount, *, method: str | None = None
+    ) -> UserAccount:
+        """Return an account with engine-mandated credential material.
+
+        The default method is the core-wide ``ss_method`` used by the legacy
+        derived-listener path.  Studio listeners pass their own method
+        explicitly because different Shadowsocks listeners may use different
+        ciphers.  UserAccount is frozen; normalization returns a NEW object
+        when a transformation is needed.
 
         * ss with a 2022 method: ``password`` becomes a proper base64 PSK
           (deterministically expanded from the stored secret when it is not
@@ -514,7 +588,7 @@ class SingBoxDriver(BaseCoreDriver):
         * uuid-carrying protocols (tuic): accept legacy ``id`` as ``uuid``.
         """
         if account.protocol == "shadowsocks":
-            method = str(self.settings.get("ss_method") or "aes-128-gcm")
+            method = str(method or self.settings.get("ss_method") or "aes-128-gcm")
             need = self._SS2022_PSK_BYTES.get(method)
             secret = str(account.settings.get("password") or "")
             if need and secret:
@@ -537,6 +611,29 @@ class SingBoxDriver(BaseCoreDriver):
                     "settings": {**account.settings, "uuid": str(legacy_id)}
                 })
         return account
+
+    def _user_entry_for_inbound(
+        self, account: UserAccount, inbound: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Render one account using the cipher of its selected listener.
+
+        Account settings keep the original password.  A 2022 listener needs
+        a deterministic uPSK derived from that password; a classic listener
+        needs the original free-form password.  Doing this per listener is
+        what makes mixed classic/2022 Studio documents internally consistent.
+        """
+        if account.protocol == "shadowsocks":
+            method = str(
+                inbound.get("method")
+                or self.settings.get("ss_method")
+                or "aes-128-gcm"
+            )
+            # Panel-provided users must use a method supported by the
+            # multi-user account path.  Native listeners with no panel users
+            # are still preserved verbatim for the binary to validate.
+            self._ss_checked_method(method)
+            account = self._normalize_account(account, method=method)
+        return self._user_entry(account)
 
     @staticmethod
     def _studio_tcp_camouflage(tag: str, raw: dict[str, Any], *, proto: str,
@@ -635,8 +732,28 @@ class SingBoxDriver(BaseCoreDriver):
         """Studio entry {tag, protocol, listen, port, …wizard fields} → native
         sing-box inbound. Every wizard field maps somewhere; anything
         unmappable raises CoreError (never silently ignored)."""
-        if raw.get("type") and raw.get("listen_port"):
-            return dict(raw)  # already native (edited in Advanced Mode)
+        if raw.get("type") and ("listen_port" in raw or "port" in raw):
+            # Native sing-box uses listen_port.  Studio's view aliases also
+            # accept legacy flat ``port`` rows; normalize only at the binary
+            # boundary, leaving the stored/preserved document untouched.
+            ib = dict(raw)
+            if "listen_port" not in ib and "port" in ib:
+                ib["listen_port"] = ib.pop("port")
+            if ib.get("type") == "shadowsocks":
+                # Native entries bypass the flat translator, so explicitly
+                # supply the listener method and, when needed, its iPSK.
+                # Never overwrite an operator-supplied native iPSK: it is
+                # part of the client credential and must survive a raw edit.
+                method = str(
+                    ib.get("method") or self.settings.get("ss_method")
+                    or "aes-128-gcm"
+                )
+                ib["method"] = method
+                if method in self._SS2022_PSK_BYTES and not ib.get("password"):
+                    psk = self._ss_server_psk(method)
+                    if psk:
+                        ib["password"] = psk
+            return ib  # already native (edited in Advanced Mode)
 
         proto = str(raw.get("protocol") or raw.get("type") or "")
         if proto not in self._STUDIO_PROTOCOLS:
@@ -1231,7 +1348,10 @@ class SingBoxDriver(BaseCoreDriver):
     async def create_account(self, account: UserAccount) -> None:
         self._ensure_supported(account.protocol)
         self._provision_credentials(account)
-        account = self._normalize_account(account)
+        # Keep the original Shadowsocks secret in the account store.  PSK
+        # derivation is listener-specific and happens at render/delivery time.
+        if account.protocol != "shadowsocks":
+            account = self._normalize_account(account)
         key = account.settings.get("id") or account.settings.get("password") \
             or account.settings.get("uuid")
         if account.enabled and not key:
@@ -1245,7 +1365,10 @@ class SingBoxDriver(BaseCoreDriver):
     async def update_account(self, account: UserAccount) -> None:
         self._ensure_supported(account.protocol)
         self._provision_credentials(account)
-        self._accounts[account.account_id] = self._normalize_account(account)
+        self._accounts[account.account_id] = (
+            account if account.protocol == "shadowsocks"
+            else self._normalize_account(account)
+        )
         await self._republish()
 
     async def delete_account(self, account_id: str) -> None:
@@ -1273,7 +1396,9 @@ class SingBoxDriver(BaseCoreDriver):
         for a in accounts:
             self._provision_credentials(a)
         self._accounts = {
-            a.account_id: self._normalize_account(a)
+            a.account_id: (
+                a if a.protocol == "shadowsocks" else self._normalize_account(a)
+            )
             for a in accounts
             if a.protocol in _PROTOCOLS
         }
@@ -1711,8 +1836,15 @@ class SingBoxDriver(BaseCoreDriver):
         if kind is OutboundKind.SHADOWSOCKS:
             if gap := need("server", "server_port", "password", "method"):
                 return None, gap
+            method = str(s["method"])
+            if method not in ss_outbound_methods("sing-box"):
+                return None, UnsupportedOutbound(
+                    name=name,
+                    reason=(f"sing-box does not support Shadowsocks outbound method "
+                            f"'{method}'; supported: {sorted(ss_outbound_methods('sing-box'))}"),
+                )
             return {"type": "shadowsocks", "tag": name, "server": s["server"],
-                    "server_port": int(s["server_port"]), "method": s["method"],
+                    "server_port": int(s["server_port"]), "method": method,
                     "password": s["password"]}, None
         if kind is OutboundKind.WIREGUARD:
             if gap := need("server", "server_port", "private_key", "peer_public_key", "local_address"):
@@ -1863,10 +1995,23 @@ class SingBoxDriver(BaseCoreDriver):
             outbound["password"] = str(account.settings["password"])
             if proto == "shadowsocks":
                 method = str(ib.get("method") or self.settings["ss_method"])
-                outbound["method"] = self._ss_checked_method(method)
-                if ib.get("password"):
-                    # SIP022 multi-user form: ss:// encodes method:iPSK:uPSK
-                    outbound["password"] = f"{ib['password']}:{account.settings['password']}"
+                # This is a client outbound, not the server-side multi-user
+                # account check; native-only methods remain representable.
+                outbound["method"] = self._ss_checked_method(method, mode="outbound")
+                # Derive the uPSK for THIS listener, not for the core-wide
+                # default.  The stored account password remains unchanged.
+                ss_account = self._normalize_account(account, method=method)
+                outbound["password"] = str(ss_account.settings["password"])
+                if method in self._SS2022_PSK_BYTES:
+                    # SIP022 multi-user form: ss:// encodes method:iPSK:uPSK.
+                    # A classic native ``password`` is a listener credential,
+                    # not an iPSK, and must never be inserted into this form.
+                    ipsk = ib.get("password") or self._ss_server_psk(method)
+                    if not ipsk:
+                        raise CoreError(
+                            f"Shadowsocks-2022 inbound '{tag}' has no server PSK"
+                        )
+                    outbound["password"] = f"{ipsk}:{ss_account.settings['password']}"
         # TLS — mirror the listener (reality pubkey rides the side map)
         tls = ib.get("tls") or {}
         if tls.get("enabled"):
@@ -1947,7 +2092,10 @@ class SingBoxDriver(BaseCoreDriver):
         )
 
         self._ensure_supported(account.protocol)
-        account = self._normalize_account(account)
+        # Shadowsocks PSK derivation is per inbound, below; keep its original
+        # secret here so mixed-method listeners do not lose the source secret.
+        if account.protocol != "shadowsocks":
+            account = self._normalize_account(account)
         triples = self._selected_inbounds(account)
         display = self._protocol_display(account.protocol)
         profile = DeliveryProfile(core_id=self.metadata.id)
@@ -1987,8 +2135,21 @@ class SingBoxDriver(BaseCoreDriver):
                 key="password", label="Password",
                 value=str(account.settings.get("password") or ""), secret=True))
         if account.protocol == "shadowsocks":
-            method = str(self.settings["ss_method"])
+            # The first usable listener owns the manual-credentials artifact;
+            # its own cipher may differ from the legacy core-wide default.
+            first_ib = triples[0][1]
+            method = str(first_ib.get("method") or self.settings["ss_method"])
+            self._ss_checked_method(method)
+            ss_account = self._normalize_account(account, method=method)
+            for field in creds_fields:
+                if field.key == "password":
+                    field.value = str(ss_account.settings["password"])
             creds_fields.append(DeliveryField(key="method", label="Cipher", value=method))
+            if method in self._SS2022_PSK_BYTES and first_ib.get("password"):
+                creds_fields.append(DeliveryField(
+                    key="ipsk", label="Server PSK (iPSK)",
+                    value=str(first_ib["password"]), secret=True,
+                ))
 
         for index, (tag, ib, meta) in enumerate(triples):
             remark = f"{display} · {tag}"
@@ -2038,7 +2199,8 @@ class SingBoxDriver(BaseCoreDriver):
         same-protocol listeners all appear in the app (first-inbound-only
         build_client_config keeps its contract on top of this)."""
         self._ensure_supported(account.protocol)
-        account = self._normalize_account(account)
+        if account.protocol != "shadowsocks":
+            account = self._normalize_account(account)
         triples = self._selected_inbounds(account)
         display = self._protocol_display(account.protocol)
         items: list[ClientConfig] = []

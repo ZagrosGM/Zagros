@@ -6,6 +6,7 @@ from uuid import UUID
 import yaml
 from jinja2.exceptions import TemplateNotFound
 
+from app.cores.shadowsocks import ss2022_inbound_credentials
 from app.subscription.funcs import get_grpc_gun
 from app.templates import render_template
 from app.utils.helpers import yml_uuid_representer
@@ -288,8 +289,12 @@ class ClashConfiguration(object):
             node['password'] = settings['password']
 
         elif inbound['protocol'] == 'shadowsocks':
-            node['password'] = settings['password']
-            node['cipher'] = settings['method']
+            try:
+                method, password = ss2022_inbound_credentials(inbound, settings)
+            except ValueError as exc:
+                raise ValueError(f"Shadowsocks inbound '{inbound.get('tag')}': {exc}") from exc
+            node['password'] = password
+            node['cipher'] = method
 
         else:
             return
@@ -388,8 +393,12 @@ class ClashMetaConfiguration(ClashConfiguration):
             node['password'] = settings['password']
 
         elif inbound['protocol'] == 'shadowsocks':
-            node['password'] = settings['password']
-            node['cipher'] = settings['method']
+            try:
+                method, password = ss2022_inbound_credentials(inbound, settings)
+            except ValueError as exc:
+                raise ValueError(f"Shadowsocks inbound '{inbound.get('tag')}': {exc}") from exc
+            node['password'] = password
+            node['cipher'] = method
 
         else:
             return

@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Docker](https://img.shields.io/badge/docker-ghcr.io%2Fzagrosgm%2Fzagros-2496ED?logo=docker&logoColor=white)](https://github.com/ZagrosGM/Zagros/pkgs/container/zagros)
 [![Docs](https://img.shields.io/badge/docs-zagros--docs-success)](https://github.com/ZagrosGM/zagros-docs)
-[![Cores](https://img.shields.io/badge/cores-7-orange)](#هسته‌های-پشتیبانی‌شده)
+[![Cores](https://img.shields.io/badge/cores-8-orange)](#هسته‌های-پشتیبانی‌شده)
 
 ### 📖 [**English README**](README.md) &nbsp;·&nbsp; [**مستندات کامل**](https://github.com/ZagrosGM/zagros-docs) &nbsp;·&nbsp; [**نصب**](#نصب)
 
@@ -50,6 +50,7 @@
 | **SoftEther VPN** | SSTP · L2TP/IPsec · SoftEther بومی | درایور خودنصب |
 | **SSH** | تونل SSH، با حسابداری دوطرفه | مدیریت توسط سیستم‌عامل |
 | **PPTP** | PPTP + MPPE *(قدیمی — ذاتاً ناامن)* | رانتایم ACCEL-PPP همراه |
+| **MTProto Proxy** | پروکسی تلگرام MTProto · پروکسی WEB تلگرام (HTTPS) | رانتایم‌های همراه MTProto و mtg-proxy |
 
 همهٔ هسته‌ها از یک رابط درایورِ مبتنی بر قابلیت مدیریت می‌شوند، پس نصب، پیکربندی، اجرا، اندازه‌گیری و حذف — فارغ از موتور زیرین — دقیقاً یک معنا دارند.
 

@@ -9,7 +9,7 @@ A multi-core VPN control panel that runs your cores on this host — and on as m
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
 [![Docker](https://img.shields.io/badge/docker-ghcr.io%2Fzagrosgm%2Fzagros-2496ED?logo=docker&logoColor=white)](https://github.com/ZagrosGM/Zagros/pkgs/container/zagros)
 [![Docs](https://img.shields.io/badge/docs-zagros--docs-success)](https://github.com/ZagrosGM/zagros-docs)
-[![Cores](https://img.shields.io/badge/cores-7-orange)](#supported-cores)
+[![Cores](https://img.shields.io/badge/cores-8-orange)](#supported-cores)
 
 ### 📖 [**مستندات فارسی**](README_FA.md) &nbsp;·&nbsp; [**Documentation**](https://zagrosgm.github.io/zagros-docs) &nbsp;·&nbsp; [**Installation**](#installation)
 
@@ -48,6 +48,7 @@ binary is baked into the image.
 | **SoftEther VPN** | SSTP · L2TP/IPsec · SoftEther native | self-installing driver |
 | **SSH** | SSH tunnelling, with bidirectional accounting | OS-managed |
 | **PPTP** | PPTP + MPPE *(legacy — insecure by design)* | bundled ACCEL-PPP runtime |
+| **MTProto Proxy** | Telegram MTProto · Telegram WEB Proxy (HTTPS) | bundled MTProto / mtg-proxy runtimes |
 
 Every core is driven through the same capability-based driver interface, so install, configure,
 start, meter and uninstall mean the same thing regardless of the engine underneath.

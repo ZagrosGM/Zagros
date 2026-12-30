@@ -44,9 +44,20 @@ jobs:
             echo "::warning title=Tests skipped::DEVKIT_TOKEN is not configured, so the suite in ZagrosGM/zagros-devkit could not be checked out."
             exit 0
           fi
-          git clone --depth 1 \
+          # The devkit suite is optional. An absent, expired, or otherwise
+          # unavailable credential must not block the release; a successful
+          # checkout with an invalid layout is still a hard error.
+          if ! git clone --depth 1 \
             "https://x-access-token:${DEVKIT_TOKEN}@github.com/ZagrosGM/zagros-devkit.git" \
-            "${RUNNER_TEMP}/devkit"
+            "${RUNNER_TEMP}/devkit"; then
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=Tests skipped::The optional devkit suite could not be cloned; skipping it."
+            exit 0
+          fi
+          if [[ ! -d "${RUNNER_TEMP}/devkit/Zagros/tests" ]]; then
+            echo "Devkit checkout does not contain Zagros/tests" >&2
+            exit 1
+          fi
           mkdir -p tests
           cp -a "${RUNNER_TEMP}/devkit/Zagros/tests"/. tests/
           echo "available=true" >> "$GITHUB_OUTPUT"

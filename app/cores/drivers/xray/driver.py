@@ -430,9 +430,17 @@ class XrayDriver(BaseCoreDriver):
                 "the xray studio document must carry at least ONE inbound — "
                 "xray cannot boot an empty listener set (legacy validation)."
             )
-        translated = self._materialize_ss2022_inbounds([
-            self._studio_entry_to_native(dict(raw)) for raw in inbounds
-        ])
+        # Reuse the REALITY material (privateKey/publicKey/shortIds) the running
+        # config already has for each tag. Without this every studio apply
+        # regenerates keys for ALL reality inbounds and breaks every existing
+        # client link (the public key and short id change).
+        self._reality_carry = self._current_reality_material()
+        try:
+            translated = self._materialize_ss2022_inbounds([
+                self._studio_entry_to_native(dict(raw)) for raw in inbounds
+            ])
+        finally:
+            self._reality_carry = {}
         tags = [str(ib.get("tag") or "") for ib in translated]
         if any(not t for t in tags) or len(set(tags)) != len(tags):
             raise CoreError("every inbound needs a unique, non-empty tag.")
@@ -447,6 +455,22 @@ class XrayDriver(BaseCoreDriver):
                 "panel; the studio bridge ships in the core backend."
             )
         await asyncio.to_thread(apply, doc)
+
+    def _current_reality_material(self) -> dict[str, dict[str, Any]]:
+        """tag -> existing ``realitySettings`` of the config xray currently runs."""
+        carry: dict[str, dict[str, Any]] = {}
+        try:
+            current = self.export_config_document()
+        except Exception:  # noqa: BLE001 — no readable config yet: nothing to keep
+            return carry
+        for ib in (current or {}).get("inbounds") or []:
+            if not isinstance(ib, dict):
+                continue
+            reality = ((ib.get("streamSettings") or {}).get("realitySettings")
+                       or {})
+            if reality.get("privateKey") and ib.get("tag"):
+                carry[str(ib["tag"])] = dict(reality)
+        return carry
 
     def _studio_entry_to_native(self, raw: dict[str, Any]) -> dict[str, Any]:
         """Wizard entry {tag, protocol, port, transport, security, …fields} →
@@ -1382,9 +1406,27 @@ class XrayDriver(BaseCoreDriver):
                     f"Reality inbound '{tag}' needs a camouflage target (SNI) — "
                     "a TLSv1.3+h2 site the server masquerades as."
                 )
-            private, public = self._xray_x25519_keypair()
             import secrets as _secrets
 
+            existing = (getattr(self, "_reality_carry", None) or {}).get(tag)
+            if existing and not raw.get("public_key"):
+                # Same tag already runs with keys: keep them so client links
+                # (pbk / sid) stay valid. Only the camouflage target changes.
+                short_ids = list(existing.get("shortIds") or []) or [
+                    _secrets.token_hex(8)]
+                return {
+                    "security": "reality",
+                    "realitySettings": {
+                        **existing,
+                        "show": False,
+                        "dest": f"{sni}:443",
+                        "xver": 0,
+                        "serverNames": [sni],
+                        "shortIds": short_ids,
+                    },
+                }
+
+            private, public = self._xray_x25519_keypair()
             return {
                 "security": "reality",
                 "realitySettings": {

@@ -229,6 +229,15 @@ def _proxy_rows(user: Any) -> Iterable[tuple[str, dict[str, Any], list[str]]]:
     return rows
 
 
+def legacy_inbound_tags(group, protocol: str, excluded: list[str]) -> list[str]:
+    """Inbound tags a legacy xray account of ``protocol`` is allowed on."""
+    if group is None:
+        return []
+    skipped = set(excluded or [])
+    return [i.tag for i in group.inbounds
+            if i.protocol == protocol and i.tag not in skipped]
+
+
 async def sync_legacy_accounts(runtime, user: Any, platform_id: int) -> None:
     """Mirror the legacy xray proxies as platform delivery accounts.
 
@@ -240,12 +249,18 @@ async def sync_legacy_accounts(runtime, user: Any, platform_id: int) -> None:
     """
     enabled = _legacy_status(user.status) == "active"
     wanted: set[str] = set()
+    catalog = await _catalog_map(runtime)
     for protocol, settings, excluded in _proxy_rows(user):
         account_id = platform_account_id(user.id, user.username, protocol)
         wanted.add(account_id)
         body = dict(settings)
         if excluded:
             body["excluded_inbounds"] = excluded
+        # The usage recorder prices traffic per inbound from
+        # settings["inbound_tags"]. The legacy mirror never wrote it, so every
+        # xray account priced as 1.0 and per-inbound coefficients were ignored.
+        body["inbound_tags"] = legacy_inbound_tags(
+            catalog.get(LEGACY_CORE_ID), protocol, excluded)
         await asyncio.to_thread(
             runtime.users.upsert_core_account,
             user_id=platform_id, core_id=LEGACY_CORE_ID, account_id=account_id,
